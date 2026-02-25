@@ -138,7 +138,7 @@ mod tests {
         // A → B → Master
         let mut graph = AudioGraph::with_master(); // 0 = Master
         let a = graph.add_node(NodeType::TrackerChannel { index: 0 }); // 1
-        let b = graph.add_node(NodeType::Sampler { sample_id: 0 }); // 2
+        let b = graph.add_node(NodeType::TrackerChannel { index: 0 }); // 2
         graph.connect(a, b);
         graph.connect(b, 0);
 

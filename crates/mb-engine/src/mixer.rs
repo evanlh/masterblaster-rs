@@ -533,21 +533,6 @@ impl Engine {
                 NodeType::BuzzMachine { .. } => {
                     self.render_machine(node_id);
                 }
-                _ => {
-                    let gain = self.mix_gains.get(node_id as usize).copied().unwrap_or(1.0);
-                    graph_state::gather_inputs(
-                        &self.song.graph,
-                        &self.graph_state.node_outputs,
-                        node_id,
-                        &mut self.graph_state.scratch,
-                    );
-                    self.graph_state.scratch.apply_gain(gain);
-                    let left = self.graph_state.scratch.channel(0)[0];
-                    let right = self.graph_state.scratch.channel(1)[0];
-                    let buf = &mut self.graph_state.node_outputs[node_id as usize];
-                    buf.channel_mut(0)[0] = left;
-                    buf.channel_mut(1)[0] = right;
-                }
             }
         }
 
@@ -683,7 +668,7 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::frequency::period_to_increment;
-    use mb_ir::{Instrument, MusicalTime, Sample, SampleData};
+    use mb_ir::{Instrument, Sample, SampleData};
 
     const SAMPLE_RATE: u32 = 44100;
 
