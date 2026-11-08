@@ -291,8 +291,37 @@ impl Engine {
     }
 
     /// Render the audio graph for `frames` frames.
+    ///
+    /// Acyclic graphs render level by level (design 026 M1): every node gathers
+    /// into its own work buffer, machines render those disjoint buffers (in
+    /// parallel when a worker pool is active), and the buffers swap into
+    /// `node_outputs` at the level barrier. Cyclic graphs keep the legacy
+    /// serial scratch path.
     fn render_graph_block(&mut self, frames: usize) {
-        // Set active frame count on all buffers
+        if self.graph_state.cyclic {
+            self.render_graph_block_legacy(frames);
+            return;
+        }
+
+        // Set active frame count on all buffers (both sides of the swap).
+        let f = frames as u16;
+        for buf in self.graph_state.node_outputs.iter_mut() {
+            buf.set_frames(f);
+        }
+        for buf in self.graph_state.work.iter_mut() {
+            buf.set_frames(f);
+        }
+
+        let level_count = self.graph_state.topo_levels.len();
+        for level_idx in 0..level_count {
+            self.render_level(level_idx, frames);
+        }
+    }
+
+    /// Legacy per-node path for cyclic graphs (defensive; no current fixture
+    /// has a cycle). `topo_order` is partial: residual cycle nodes are never
+    /// rendered and `clear_outputs` keeps their outputs silent.
+    fn render_graph_block_legacy(&mut self, frames: usize) {
         let f = frames as u16;
         for buf in &mut self.graph_state.node_outputs {
             buf.set_frames(f);
@@ -323,6 +352,73 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// Render one topological level: gather inputs into per-node work buffers,
+    /// run the level's machines, then swap work buffers into `node_outputs`.
+    ///
+    /// Nodes in a level only consume outputs of strictly earlier levels, so
+    /// gathering the whole level up front reads the same values the old
+    /// interleaved order did, in the same stable connection order — serial and
+    /// parallel execution produce bit-identical output.
+    fn render_level(&mut self, level_idx: usize, frames: usize) {
+        let level_len = self.graph_state.topo_levels[level_idx].len();
+
+        // Phase 1: gather every node's inputs into its own work buffer.
+        // Bypassed machine nodes output silence; all others (including Master
+        // and machines without an instance) keep the gathered sum.
+        for li in 0..level_len {
+            let ni = self.graph_state.topo_levels[level_idx][li] as usize;
+            if self.is_machine_node(ni) && self.is_bypassed(ni) {
+                self.graph_state.work[ni].silence();
+                continue;
+            }
+            graph_state::gather_inputs(
+                &self.graph_state.conn_by_dest,
+                &self.graph_state.node_outputs,
+                ni as u16,
+                &mut self.graph_state.work[ni],
+            );
+        }
+
+        // Phase 2: run machines on the disjoint work buffers.
+        self.render_level_machines(level_idx, frames);
+
+        // Phase 3: publish outputs (swap is O(1); both sides have `frames` set).
+        for li in 0..level_len {
+            let ni = self.graph_state.topo_levels[level_idx][li] as usize;
+            core::mem::swap(
+                &mut self.graph_state.work[ni],
+                &mut self.graph_state.node_outputs[ni],
+            );
+        }
+    }
+
+    /// Run every renderable machine in a level, in level order.
+    fn render_level_machines(&mut self, level_idx: usize, _frames: usize) {
+        let level_len = self.graph_state.topo_levels[level_idx].len();
+        for li in 0..level_len {
+            let ni = self.graph_state.topo_levels[level_idx][li] as usize;
+            if !self.is_machine_node(ni) || self.is_bypassed(ni) {
+                continue;
+            }
+            if let Some(machine) = self.machines.get_mut(ni).and_then(Option::as_mut) {
+                machine.render(&mut self.graph_state.work[ni]);
+            }
+        }
+    }
+
+    /// True when the node is a `NodeType::Machine` (Master never renders a machine).
+    fn is_machine_node(&self, ni: usize) -> bool {
+        matches!(
+            self.song.graph.nodes.get(ni).map(|n| &n.node_type),
+            Some(NodeType::Machine { .. })
+        )
+    }
+
+    /// Per-node bypass flag (false when the vec is shorter than the graph).
+    fn is_bypassed(&self, ni: usize) -> bool {
+        self.node_bypass.get(ni).copied().unwrap_or(false)
     }
 
     /// Render a BuzzMachine node for N frames.
