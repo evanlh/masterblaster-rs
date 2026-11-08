@@ -1,14 +1,12 @@
 //! Registry mapping Buzz machine names to Faust DSP implementations.
 
-use mb_engine::machine::Machine;
-
 use crate::faust_machine::FaustMachine;
 
 /// Look up a Faust DSP implementation for a Buzz machine name.
 ///
 /// DSP sources are embedded at compile time via `include_str!`.
 /// Returns `None` if no Faust implementation exists for the given name.
-pub fn create_faust_machine(name: &str) -> Option<Box<dyn Machine>> {
+pub fn create_faust_machine(name: &str) -> Option<FaustMachine> {
     let (dsp_name, source) = match name {
         "Jeskola Filter" => ("filter", include_str!("../../../faust/filter.dsp")),
         "Jeskola Filter 2" => ("filter2", include_str!("../../../faust/filter2.dsp")),
@@ -83,7 +81,5 @@ pub fn create_faust_machine(name: &str) -> Option<Box<dyn Machine>> {
         "Zephod Phaser" => ("zephod_phaser", include_str!("../../../faust/zephod_phaser.dsp")),
         _ => return None,
     };
-    FaustMachine::from_source_cached(dsp_name, source)
-        .ok()
-        .map(|m| Box::new(m) as Box<dyn Machine>)
+    FaustMachine::from_source_cached(dsp_name, source).ok()
 }

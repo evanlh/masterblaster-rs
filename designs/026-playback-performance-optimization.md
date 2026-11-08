@@ -1,18 +1,19 @@
 # 026: Playback Performance Optimization
 
 Created: 20261014
-Updated: 20261016
+Updated: 20261108
 
 ## Status
 
 - [x] A1: Eliminate per-block allocations in `FaustMachine::render`
 - [ ] A2: Single-dispatch mono/stereo interpolation in `SampleData::get_stereo_interpolated`
 - [ ] A3: Hoist `has_loop()` / `len()` / loop bounds out of the per-sample loop
-- [ ] A4: Remove the event `.clone()` in the dispatch loop
-- [ ] A5: Replace `dyn Machine` with a closed-enum `MachineInstance`
+- [x] A4: Remove the event `.clone()` in the dispatch loop
+- [x] A5: Replace `dyn Machine` with a closed-enum `MachineInstance`
 - [ ] A6: In-place gather (remove the scratch→output copy)
 - [ ] A7: Lazy `clear_outputs` (only silence buffers actually written)
 - [ ] M1: Parallel render of independent topo "levels"
+- [ ] O1: Batch offline rendering into `BLOCK_SIZE` chunks
 - [ ] M2: Parallel offline render
 - [x] T1: Throttle the winit redraw loop during playback (`ControlFlow::Poll` → `WaitUntil`)
 - [x] T2: Remove per-frame allocation in `track_position_modeline`
@@ -61,6 +62,13 @@ Interpretation:
   allocs × 44100 frames). The realtime path (256-frame blocks) only pays that 172×/sec,
   so realtime is comfortably faster than 1.54× — but the allocation is still real and
   is the single highest-leverage fix for both paths.
+
+A full 100-sample Criterion run for combined A4/A5 on 20261108 measured 27.092 ms
+(10ch), 49.857 ms (20ch), and 31.347 ms (10ch + 10 passthrough). The first two showed
+no statistically significant change against the saved pre-change baseline; the
+passthrough chain improved by 7.3% (p = 0.01), matching the expected static-dispatch
+win. A4 alone is unlikely to be visible because events are sparse and its removed
+clone is a shallow struct copy.
 
 The priority ordering below is: **A1, T1** (allocation + GUI contention, the direct
 stutter causes), then **A2, A3** (per-sample loop), then **T4, T2, T3** (GUI frame
@@ -127,36 +135,47 @@ NoteOn (or once per `render_block`) and index it inside the loop.
 
 #### A4: Remove the event `.clone()` in dispatch
 
-`crates/mb-engine/src/mixer.rs:376-379` clones each `Event` before dispatch because
+`crates/mb-engine/src/mixer.rs` cloned each `Event` before dispatch because
 `self.event_buf` (borrowed for iteration) and `self.machines` (mutably borrowed inside
-`dispatch_event`) cannot both be held. Restructure to avoid the simultaneous borrow —
-e.g. drain `event_buf` outward (`std::mem::take` the `Vec`, push back leftovers) or
-iterate by index while taking items out — so `dispatch_event(&event)` can operate on a
-reference. (Design 018 P5; still open.)
+`dispatch_event`) could not both be held. The implemented fix uses `core::mem::take`
+to move the buffer out, dispatches borrowed events in order, then restores the same
+`Vec` and its reserved allocation. (Design 018 P5.)
 
-- **Impact**: removes one allocation/clone per event per sub-block. Smaller than A1–A3
-  because events are sparse relative to samples, but free once done.
-- **Risk**: low; the clone exists only to satisfy the borrow checker.
+- **Impact**: removes one shallow struct copy per event per sub-block; the current
+  `Event` payload does not heap-allocate when cloned. Smaller than A1–A3 because
+  events are sparse relative to samples.
+- **Risk**: low; dispatch does not re-enter event draining, and existing event-order
+  and allocation-guard tests cover the transformation.
 
 #### A5: Replace `dyn Machine` with a closed-enum `MachineInstance`
 
-`mixer.rs:343` dispatches every node render through a `Box<dyn Machine>` vtable. The
-set of machines is closed and small (TrackerMachine, AmigaFilter, Passthrough, plus
-FaustMachine under the `faust` feature). Replace the trait object with an enum and
-`match`-based dispatch:
+`mixer.rs` dispatched every node render through a `Box<dyn Machine>` vtable. Machine
+storage is now `Vec<Option<MachineInstance>>`, with exhaustive `match` delegates for
+`AudioStream` and `Machine` and an inlineable `render` entry point:
 
 ```rust
-enum MachineInstance { Tracker(TrackerMachine), Amiga(AmigaFilter), Passthrough, Faust(FaustMachine) }
+enum MachineInstance {
+    Tracker(TrackerMachine),
+    AmigaFilter(AmigaFilter),
+    Passthrough(PassthroughMachine),
+    #[cfg(feature = "faust")]
+    Faust(FaustMachine),
+}
 ```
 
-(Design 018 P8; still open.) This enables inlining of the render call and removes the
-indirect call per node per block, and it makes M1’s level-parallelism easier to reason
-about (no `dyn` across threads).
+(Design 018 P8.) The `Machine` trait and metadata moved to `mb-ir::machine` and are
+re-exported from `mb_engine::machine`. This breaks the would-be dependency cycle:
+`mb-faust` depends only on the trait in `mb-ir`, while `mb-engine`'s optional `faust`
+feature depends on the concrete `FaustMachine`. `mb-master` and Faust benchmarks wrap
+created DSPs in `MachineInstance::Faust`; `create_faust_machine` now returns the
+concrete type. The cold `Engine::machine()` test accessor retains its `&dyn Machine`
+compatibility view, but no hot-path storage or call uses a trait object.
 
-- **Impact**: modest per-node win; the bigger value is as a prerequisite for M1 and for
-  removing the `Box`/trait-object noise.
-- **Risk**: medium-large — touches `Machine` trait, `mb-faust`, `mb-master::build_machines`
-  and `Engine::replace_machine`. Schedule last among A-items.
+- **Impact**: removes the indirect call and `Box` allocation per node, with the largest
+  measured benefit on the 10-passthrough chain. Also gives M1 a concrete `Send` payload.
+- **Risk**: medium-large — arbitrary downstream `Machine` implementations can no longer
+  be injected; `with_machines`, `replace_machine`, and the Faust factory intentionally
+  expose the closed set instead.
 
 #### A6: In-place gather (remove scratch→output copy)
 
@@ -190,24 +209,81 @@ entire buffer) and silence only what is read before it is written. (Design 018 Q
 
 #### M1: Parallel render of independent topo levels
 
-`render_graph_block` (mixer.rs:295-327) walks `topo_order` serially. Topological order
-is only a partial order: nodes whose inputs all come from already-rendered nodes form
-independent "levels" that can render concurrently. Partition `topo_order` into level
-sets (Kahn layers) and run each level’s nodes across a small thread pool (or
-`std::thread::scope` with per-thread scratch buffers). Each node only writes its own
-`node_outputs[node]`, so with **one scratch buffer per worker** the nodes in a level are
-independent.
+`render_graph_block` walks `topo_order` serially. A5 removes trait-object storage, but
+M1 still needs an execution plan, disjoint buffers, and a persistent worker pool.
+Do **not** use `std::thread::scope` to create threads in each audio block.
 
-Caveat: `TrackerMachine` owns *all* channels and is the serialization point. The big
-win is for BMX graphs with several parallel effect chains hanging off a shared
-pre/tracker — those effects run in parallel on separate cores. A follow-on (larger)
-idea is to split the tracker per track so the track + its dedicated FX chain each live
-on their own worker and only the final merge is serial.
+1. **Precompute levels in `GraphState::from_graph`.** Scan the existing stable
+   `topo_order`, assigning each node `depth = 1 + max(depth[predecessor])` (zero for
+   sources). Store `topo_levels: Vec<Vec<NodeId>>` and `max_level_width`, preserving
+   `topo_order` and its relative order for the serial path. If the topo result is
+   partial, mark the graph cyclic and keep the entire render serial; do not schedule
+   residual cycle nodes or invent feedback semantics. All sorting and allocation stay
+   at graph construction.
+2. **Add one work buffer per node.** For each level, the audio thread first gathers
+   every node's inputs into `work[node]` in stable connection order. Workers then run
+   only `MachineInstance::render` on their own machine and work buffer. After the level
+   barrier, swap `work[node]` with `node_outputs[node]` in topo order, then gather the
+   next level. Workers never mutate the shared `node_outputs` slice, avoiding aliasing
+   and making gather/master summation deterministic. Gather silences each work buffer
+   first, which Tracker requires because it accumulates with `+=`. Bypassed nodes are
+   explicitly silenced; a missing machine retains the gathered input, and Master stays
+   a serial gather job. This buffer/swap restructure can also deliver A6 and most of A7
+   before threading is enabled.
+3. **Use a small persistent pool.** Create workers before entering the audio allocation
+   guard, size them from useful level width and available cores (initially cap at 3
+   workers plus the audio thread), and reserve job storage for `max_level_width`.
+   Workers only render fully initialized, distinct Faust instances; JIT, event/tick
+   dispatch, parameter changes, and machine replacement remain on the audio thread.
+   Any lifetime-erased job pointers must be isolated in the pool module, with disjoint
+   machine/buffer ownership until an acquire completion barrier. The audio thread
+   executes jobs while waiting and always finishes a published level.
+4. **Keep a conservative serial fallback.** Use it for `no_std`, cycles, singleton
+   levels, levels without at least two expensive (Tracker/Faust) jobs, small initial
+   block sizes, disabled parallel mode, or pool creation failure. Passthrough-only
+   width is not a reason to wake workers. Keep forced-serial and worker-count controls
+   for tests and benchmarks.
+5. **Guard every worker.** `assert_no_alloc` state is thread-local, so preallocation on
+   the audio thread is not enough: wrap worker job bodies in `assert_no_alloc` under
+   `alloc_check`. Pool queues, jobs, levels, and work buffers must all be allocated at
+   initialization; Faust extra-input buffers need the same pre-sizing as its outputs.
 
-- **Impact**: high **if** the song has parallel branches (most real Buzz songs do); ~0
-  for the linear MOD chain (Tracker→Filter→Master).
-- **Risk**: medium. Must keep the allocation-free guarantee if `alloc_check` is on, and
-  must not assume a thread count larger than useful for `<10` nodes.
+Verification requires level-plan tests (linear, fan-out, diamond, duplicate edges,
+orphans, and cycles), exact f32 serial-vs-parallel comparisons across repeated blocks
+and tick/event boundaries, bypass and missing-machine cases, stateful Faust instances,
+pool restart/drop, and worker-side allocation checks. Benchmark forced serial versus
+1/2/3 workers on `faust_engine_parallel_4/8`; `engine_bench`, `faust_engine_deep_*`,
+and the direct `faust_render_*` cases are no-regression guards, not M1 win targets.
+
+Caveat: each `TrackerMachine` still owns all of its channels. The win is parallel
+source/effect branches in real BMX graphs such as Insomnium, not the synthetic linear
+chains. A larger follow-on could split trackers per track so each track and its FX
+chain can stay on one worker.
+
+- **Impact**: high on wide Faust levels; zero on the three current `engine_bench`
+  topologies, the deep Faust chains, and direct Faust micro-benchmarks.
+- **Risk**: medium-high due to realtime scheduling and worker allocation guarantees.
+  Land per-node work/swap and O1 first, then enable parallel execution behind a config
+  switch only after exact-output and worst-case block-time tests pass.
+
+#### O1: Batch offline rendering (higher benchmark priority than M1)
+
+`render_song_frames` still calls `render_frame()` for every sample, even after A1/A4/A5.
+Render reusable `BLOCK_SIZE` chunks instead, appending up to 256 frames per iteration.
+Add an engine API such as `render_block_until_finished(&mut [[f32; 2]]) -> usize` so
+song-end handling returns the exact frame count rather than appending as many as 255
+extra tail frames. Verify identical samples **and output length** against the old path.
+
+This removes up to 256× graph traversals, clear/gather passes, and Faust call overhead
+on WAV export, and gives any later parallel work useful block sizes. The current
+quick-mode WahPro2 micro-benchmark makes the call-overhead scale concrete: 256 separate
+1-frame calls at 311.81 ns each cost about 79.8 µs, versus 45.89 µs for one 256-frame
+call (an estimated 42% reduction before counting graph-walk savings). O1 should affect
+offline benchmarks more than M1 and avoids M2's stateful-effect seam problem. For the
+existing synthetic suite, A2/A3 are the next wins for 10ch/20ch, while per-node
+work/swap plus lazy clearing is the next win for the serial passthrough/deep chains.
+None of those paths benefits from M1; only `faust_engine_parallel_4/8` directly measures
+its intended advantage.
 
 #### M2: Parallel offline render
 
@@ -284,8 +360,9 @@ only emits `DrawList` primitives from the cached layout.
 - `crates/mb-engine/src/channel.rs` — A3 (hoist loop metadata).
 - `crates/mb-engine/src/mixer.rs` — A4 (event clone), A6 (in-place gather), M1 (level parallelism).
 - `crates/mb-engine/src/graph_state.rs` — A7 (lazy clear), M1 (level partitioning).
+- `crates/mb-ir/src/machine.rs` — A5 (shared trait/metadata, avoiding a Faust dependency cycle).
 - `crates/mb-engine/src/machine.rs` (+ `machines/*`, `mb-master`, `mb-faust`) — A5 (closed enum).
-- `crates/mb-master/src/lib.rs` — M2 (parallel offline render).
+- `crates/mb-master/src/lib.rs` — O1 (batched offline render), M2 (parallel offline render).
 - `src/main.rs` — T1 (throttle redraw).
 - `src/ui/mod.rs` — T2 (modeline scratch).
 - `src/ui/pattern_editor.rs` — T3 (hoist pattern lookup).
@@ -294,8 +371,9 @@ only emits `DrawList` primitives from the cached layout.
 ## Edge cases
 
 - **Allocation-free guarantee.** `render_block` is wrapped in `assert_no_alloc` under
-  `alloc_check`. A1 and A4 must remain allocation-free; M1’s thread pool must either be
-  allocated at init or only used when `alloc_check` is off (mirror `alloc_permit`).
+  `alloc_check`. A1 and A4 must remain allocation-free. M1’s thread pool and jobs must
+  be allocated at init, and each worker needs its own allocation guard because the
+  assertion's thread-local state does not propagate from the audio thread.
 - **Single-input vs multi-input nodes (A6).** A node with zero inputs must still produce
   silence (lazy clear must not leak stale audio).
 - **Level parallelism and feedback cycles (M1).** `topological_sort` already defensively
@@ -319,8 +397,11 @@ only emits `DrawList` primitives from the cached layout.
    and A4 keep the audio thread allocation-free even with Faust machines loaded.
 5. Playback smoke test: load a multi-WahPro2 BMX, play, and confirm no underruns with the
    GUI idle and with the Graph view open (exercises T1/T4).
-6. For M1: instrument `render_graph_block` level execution; confirm a parallel-branch BMX
-   scales and the linear MOD chain does not regress.
+6. For O1: compare old/new offline f32 output and exact output length, then re-time WAV
+   export before attempting M2.
+7. For M1: instrument `render_graph_block` level execution; compare exact serial/parallel
+   output and worker-side allocation checks, confirm `faust_engine_parallel_4/8` scales
+   with worker count, and confirm all serial benchmarks do not regress.
 
 ## Relationship to other designs
 

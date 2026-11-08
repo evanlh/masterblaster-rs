@@ -18,6 +18,7 @@ mod effects;
 mod event;
 mod graph;
 mod instrument;
+pub mod machine;
 mod mod_envelope;
 mod modulator;
 mod pattern;

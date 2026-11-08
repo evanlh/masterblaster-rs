@@ -22,7 +22,7 @@ Full design in [SPECIFICATION.md](SPECIFICATION.md). Design docs in [designs/](d
 - L-R-R-L channel panning (classic Amiga stereo)
 - Song end detection (stops at last pattern row, handles PatternBreak/PositionJump)
 - Effects: VolumeSlide, PortaUp/Down, TonePorta, TonePortaVolSlide, Vibrato, VibratoVolSlide, Tremolo, Arpeggio, RetriggerNote, NoteCut, SampleOffset, FineVolumeSlide, FinePorta
-- Machine trait + audio graph: TrackerMachine, AmigaFilter, PassthroughMachine
+- Closed `MachineInstance` enum + audio graph: TrackerMachine, AmigaFilter, PassthroughMachine, optional FaustMachine
 - Faust JIT machines: Jeskola Filter 2, Jeskola Reverb 2, Jeskola Freeverb, FSM WahPro, FSM WahPro2
 - Effect machine parameter automation (BMX param patterns → `set_param`)
 - Pattern editing with edit mode toggle, undo/redo, copy/paste
@@ -111,7 +111,7 @@ HTML reports are generated in `target/criterion/`.
 - **f32 throughout**: Engine returns `[f32; 2]` from `render_frame()`. Channel rendering is pure f32 (volume/panning hoisted outside loop). No i16 in the render path.
 - **AudioStream trait**: `{ channel_config(), render(&mut AudioBuffer) }` — Machine extends AudioStream.
 - **Graph-based routing**: Tracker→AmigaFilter→Master (MOD), or arbitrary BMX graph. Per-node `mix_gains: Vec<f32>` for attenuation.
-- **Machine trait**: `Machine: AudioStream + Send { info, init, tick, stop, set_param, apply_event, set_speed }` — f32 buffers throughout
+- **Machine dispatch**: `Machine: AudioStream + Send` and its metadata live in `mb-ir::machine` (re-exported by `mb-engine`); graphs store closed `MachineInstance` enums for static render dispatch — f32 buffers throughout
 - **TrackerMachine**: Encapsulates all channel logic. Owns channels, samples, instruments. Events routed via `EventTarget::NodeChannel(node_id, channel)`.
 - **Beat-based timing**: `MusicalTime { beat, sub_beat }` with `SUB_BEAT_UNIT = 720720` (LCM 1..16). Rows positioned in beat-space (speed-independent); speed only affects per-tick effects and NoteDelay.
 - **Event-driven**: patterns lazily emit events via EventSource/ClipSource cursors; engine consumes sorted event queue
@@ -135,6 +135,7 @@ HTML reports are generated in `target/criterion/`.
 ```
 masterblaster-rs/
 ├── Cargo.toml              # Workspace root + main app package
+├── ARCHITECTURE.md         # Crate dependencies + layer/runtime restrictions
 ├── SPECIFICATION.md
 ├── .cargo/
 │   └── config.toml         # Cargo aliases (cli, ta)
@@ -175,9 +176,10 @@ masterblaster-rs/
 └── crates/
     ├── mb-ir/src/           # Core IR types (no_std)
     │   ├── audio_buffer.rs  # AudioBuffer: multichannel f32 planar buffer
-    │   └── audio_traits.rs  # AudioSource, AudioStream, ChannelConfig traits
+    │   ├── audio_traits.rs  # AudioSource, AudioStream, ChannelConfig traits
+    │   └── machine.rs       # Machine trait + metadata (extends AudioStream)
     ├── mb-engine/src/       # Playback engine (no_std)
-    │   ├── machine.rs       # Machine trait (extends AudioStream)
+    │   ├── machine.rs       # MachineInstance: closed enum with static dispatch
     │   └── machines/        # Built-in machines (amiga_filter.rs)
     ├── mb-audio/src/        # Audio output backends (cpal)
     ├── mb-formats/src/      # Format parsers (MOD, BMX, WAV)

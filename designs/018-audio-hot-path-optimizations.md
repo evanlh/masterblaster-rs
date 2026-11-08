@@ -1,7 +1,7 @@
 # 018: Audio Hot-Path Optimizations
 
 Created: 20260302
-Updated: 20260302
+Updated: 20261108
 
 ## Status
 
@@ -9,10 +9,10 @@ Updated: 20260302
 - [ ] P2: Redundant mono sample reads — early-return `(left, left)` for mono
 - [x] P3: gather_inputs linear scan — pre-indexed `conn_by_dest` at init
 - [x] P4: gain_linear recomputed per frame — precomputed in `conn_by_dest`
-- [ ] P5: Event clone in render loop — extract target+payload before dispatch
+- [x] P5: Event clone in render loop — temporarily take and restore the event buffer
 - [x] P6: u64 division every non-tick frame — lazy sub-beat evaluation (interpolate_sub_beat removed)
 - [ ] P7: Enum match on every sample read — normalize to Mono16 at load
-- [ ] P8: Replace `dyn Machine` with enum dispatch — enable inlining in render loop
+- [x] P8: Replace `dyn Machine` with enum dispatch — enable inlining in render loop
 
 ### Minor (Q-Level)
 - [x] Q1: Double `channel_mut` calls in TrackerMachine::render — uses `channels_mut_2(0, 1)`
@@ -158,7 +158,7 @@ pub fn get_stereo_interpolated(&self, pos_fixed: u64) -> (i16, i16) {
 
 ---
 
-## P5: Event Clone in Render Loop
+## P5: Event Clone in Render Loop — DONE
 
 **File:** `crates/mb-engine/src/mixer.rs:192`
 
@@ -211,6 +211,9 @@ for i in start..end {
 The fundamental issue is that `dispatch_event` takes `&mut self`. The cleanest fix may be to inline the dispatch logic at the call site or use a helper that only borrows the needed fields.
 
 **Impact:** Small per-event savings. Events typically fire once per row (every ~7350 frames at 125 BPM / speed 6), so this is low-frequency. Worth fixing for code clarity more than performance.
+
+**Implemented:** `render_block_inner` now uses `core::mem::take` on `event_buf`, dispatches
+borrowed events in order, and restores the original allocated `Vec` without cloning.
 
 ---
 
@@ -336,7 +339,7 @@ This trades memory (8-bit→16-bit doubles size) for simpler/faster reads. For M
 
 ---
 
-## P8: Replace `dyn Machine` with Enum Dispatch
+## P8: Replace `dyn Machine` with Enum Dispatch — DONE
 
 **File:** `crates/mb-engine/src/mixer.rs`, `crates/mb-engine/src/machine.rs`
 
@@ -371,6 +374,12 @@ The `create_machine` factory in `machines/mod.rs` returns `MachineInstance` inst
 **Extensibility:** The only planned external machine interface is Faust DSP, which would compile to a single `FaustMachine` variant wrapping generated code. No runtime plugin loading is planned, so a closed enum is sufficient.
 
 **Impact:** Enables LLVM to inline `render()` at every call site in the graph traversal. Combined with block-based rendering (P1), this is the difference between "SIMD in theory" and "SIMD in practice" — the compiler must see the loop body to vectorize it. Also eliminates one heap allocation per machine node.
+
+**Implemented:** Engine and controller storage now use `Vec<Option<MachineInstance>>`.
+The enum statically delegates all machine operations, including an `#[inline]` render
+entry point. The trait/metadata live in `mb-ir::machine` so the optional Faust variant
+does not create an `mb-engine` ↔ `mb-faust` dependency cycle; `mb_engine::machine`
+re-exports them for compatibility.
 
 ---
 

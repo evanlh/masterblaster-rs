@@ -1,7 +1,7 @@
 //! FaustMachine — Machine adapter for JIT-compiled Faust DSPs.
 
 use mb_ir::{AudioBuffer, AudioStream, ChannelConfig, BLOCK_SIZE};
-use mb_engine::machine::{Machine, MachineInfo, MachineType};
+use mb_ir::machine::{Machine, MachineInfo, MachineType};
 
 use crate::compiler::CompiledDsp;
 use crate::ffi;

@@ -1,67 +1,142 @@
-//! Machine trait for audio generators and effects.
+//! Closed machine storage with static dispatch for audio rendering.
 
-use alloc::string::String;
-use alloc::vec::Vec;
+pub use mb_ir::machine::{Machine, MachineInfo, MachineType, ParamInfo};
+use mb_ir::{AudioBuffer, AudioStream, ChannelConfig, EventPayload};
 
-use mb_ir::{AudioStream, EventPayload};
+use crate::machines::tracker::TrackerMachine;
+use crate::machines::{AmigaFilter, PassthroughMachine};
+#[cfg(feature = "faust")]
+use mb_faust::faust_machine::FaustMachine;
 
-/// Whether a machine generates or processes audio.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MachineType {
-    Generator,
-    Effect,
+/// Every machine implementation that can appear in an audio graph.
+///
+/// Keeping the closed set in an enum lets the compiler inline built-in render
+/// implementations and avoids a heap allocation and vtable dispatch per node.
+pub enum MachineInstance {
+    Tracker(TrackerMachine),
+    AmigaFilter(AmigaFilter),
+    Passthrough(PassthroughMachine),
+    #[cfg(feature = "faust")]
+    Faust(FaustMachine),
 }
 
-/// Metadata describing a machine's parameters.
-pub struct ParamInfo {
-    pub id: u16,
-    pub name: String,
-    pub min: i32,
-    pub max: i32,
-    pub default: i32,
-    pub no_value: i32,
-}
-
-impl ParamInfo {
-    pub fn new(id: u16, name: &str, min: i32, max: i32, default: i32) -> Self {
-        Self { id, name: String::from(name), min, max, default, no_value: 0 }
+impl AudioStream for MachineInstance {
+    fn channel_config(&self) -> ChannelConfig {
+        match self {
+            Self::Tracker(m) => m.channel_config(),
+            Self::AmigaFilter(m) => m.channel_config(),
+            Self::Passthrough(m) => m.channel_config(),
+            #[cfg(feature = "faust")]
+            Self::Faust(m) => m.channel_config(),
+        }
     }
-}
 
-/// Metadata about a machine.
-pub struct MachineInfo {
-    pub name: String,
-    pub short_name: String,
-    pub author: String,
-    pub machine_type: MachineType,
-    pub params: Vec<ParamInfo>,
-}
-
-impl MachineInfo {
-    pub fn new(name: &str, short_name: &str, author: &str, machine_type: MachineType, params: Vec<ParamInfo>) -> Self {
-        Self {
-            name: String::from(name),
-            short_name: String::from(short_name),
-            author: String::from(author),
-            machine_type,
-            params,
+    #[inline]
+    fn render(&mut self, output: &mut AudioBuffer) {
+        match self {
+            Self::Tracker(m) => m.render(output),
+            Self::AmigaFilter(m) => m.render(output),
+            Self::Passthrough(m) => m.render(output),
+            #[cfg(feature = "faust")]
+            Self::Faust(m) => m.render(output),
         }
     }
 }
 
-/// Core trait for audio generators and effects.
-///
-/// Extends `AudioStream` for buffer-based rendering.
-pub trait Machine: AudioStream + Send {
-    fn info(&self) -> &MachineInfo;
-    fn init(&mut self, sample_rate: u32);
-    fn tick(&mut self);
-    fn stop(&mut self);
-    fn set_param(&mut self, param: u16, value: i32);
+impl Machine for MachineInstance {
+    fn info(&self) -> &MachineInfo {
+        match self {
+            Self::Tracker(m) => m.info(),
+            Self::AmigaFilter(m) => m.info(),
+            Self::Passthrough(m) => m.info(),
+            #[cfg(feature = "faust")]
+            Self::Faust(m) => m.info(),
+        }
+    }
 
-    /// Dispatch a channel event to a sub-channel within this machine.
-    fn apply_event(&mut self, _channel: u8, _payload: &EventPayload) {}
+    fn init(&mut self, sample_rate: u32) {
+        match self {
+            Self::Tracker(m) => m.init(sample_rate),
+            Self::AmigaFilter(m) => m.init(sample_rate),
+            Self::Passthrough(m) => m.init(sample_rate),
+            #[cfg(feature = "faust")]
+            Self::Faust(m) => m.init(sample_rate),
+        }
+    }
 
-    /// Notify the machine of a speed change (ticks per row).
-    fn set_speed(&mut self, _speed: u8) {}
+    fn tick(&mut self) {
+        match self {
+            Self::Tracker(m) => m.tick(),
+            Self::AmigaFilter(m) => m.tick(),
+            Self::Passthrough(m) => m.tick(),
+            #[cfg(feature = "faust")]
+            Self::Faust(m) => m.tick(),
+        }
+    }
+
+    fn stop(&mut self) {
+        match self {
+            Self::Tracker(m) => m.stop(),
+            Self::AmigaFilter(m) => m.stop(),
+            Self::Passthrough(m) => m.stop(),
+            #[cfg(feature = "faust")]
+            Self::Faust(m) => m.stop(),
+        }
+    }
+
+    fn set_param(&mut self, param: u16, value: i32) {
+        match self {
+            Self::Tracker(m) => m.set_param(param, value),
+            Self::AmigaFilter(m) => m.set_param(param, value),
+            Self::Passthrough(m) => m.set_param(param, value),
+            #[cfg(feature = "faust")]
+            Self::Faust(m) => m.set_param(param, value),
+        }
+    }
+
+    fn apply_event(&mut self, channel: u8, payload: &EventPayload) {
+        match self {
+            Self::Tracker(m) => m.apply_event(channel, payload),
+            Self::AmigaFilter(m) => m.apply_event(channel, payload),
+            Self::Passthrough(m) => m.apply_event(channel, payload),
+            #[cfg(feature = "faust")]
+            Self::Faust(m) => m.apply_event(channel, payload),
+        }
+    }
+
+    fn set_speed(&mut self, speed: u8) {
+        match self {
+            Self::Tracker(m) => m.set_speed(speed),
+            Self::AmigaFilter(m) => m.set_speed(speed),
+            Self::Passthrough(m) => m.set_speed(speed),
+            #[cfg(feature = "faust")]
+            Self::Faust(m) => m.set_speed(speed),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passthrough_instance_delegates_render_and_info() {
+        let mut concrete = PassthroughMachine::new();
+        let mut instance = MachineInstance::Passthrough(PassthroughMachine::new());
+        let mut expected = AudioBuffer::new(2, 2);
+        let mut actual = AudioBuffer::new(2, 2);
+        for (i, frame) in [(0.5, -0.25), (-0.75, 1.0)].into_iter().enumerate() {
+            expected.channel_mut(0)[i] = frame.0;
+            expected.channel_mut(1)[i] = frame.1;
+            actual.channel_mut(0)[i] = frame.0;
+            actual.channel_mut(1)[i] = frame.1;
+        }
+
+        concrete.render(&mut expected);
+        instance.render(&mut actual);
+
+        assert_eq!(actual.channel(0), expected.channel(0));
+        assert_eq!(actual.channel(1), expected.channel(1));
+        assert_eq!(instance.info().name, "Passthrough");
+    }
 }

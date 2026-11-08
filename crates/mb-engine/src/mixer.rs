@@ -1,13 +1,12 @@
 //! Main playback engine.
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
-use mb_ir::{Edit, Event, EventPayload, EventTarget, MusicalTime, NodeType, Song, SUB_BEAT_UNIT};
+use mb_ir::{AudioStream, Edit, Event, EventPayload, EventTarget, MusicalTime, NodeType, Song, SUB_BEAT_UNIT};
 
 use crate::clip_source::ClipSourceState;
 use crate::event_source::EventSource;
 use crate::graph_state::{self, GraphState};
-use crate::machine::Machine;
+use crate::machine::{Machine, MachineInstance};
 use crate::machines;
 
 /// The main playback engine.
@@ -43,7 +42,7 @@ pub struct Engine {
     /// Time at which the song ends (set by schedule_song)
     song_end_time: Option<MusicalTime>,
     /// Machine instances (indexed by NodeId; `Some` only for BuzzMachine nodes).
-    machines: Vec<Option<Box<dyn Machine>>>,
+    machines: Vec<Option<MachineInstance>>,
     /// Per-node bypass flags (indexed by NodeId).
     node_bypass: Vec<bool>,
 }
@@ -64,7 +63,7 @@ fn channels_for_node(song: &Song, node_id: u16) -> &[mb_ir::ChannelSettings] {
 ///
 /// Creates TrackerMachine for tracker nodes and built-in machines for others.
 /// Callers can override individual slots before passing to `Engine::with_machines`.
-pub fn init_machines(song: &Song, sample_rate: u32) -> Vec<Option<Box<dyn Machine>>> {
+pub fn init_machines(song: &Song, sample_rate: u32) -> Vec<Option<MachineInstance>> {
     song.graph.nodes.iter().map(|node| {
         if let NodeType::Machine { is_tracker, machine_name } = &node.node_type {
             if *is_tracker {
@@ -80,7 +79,7 @@ pub fn init_machines(song: &Song, sample_rate: u32) -> Vec<Option<Box<dyn Machin
                     mix_gain,
                 );
                 machine.init(sample_rate);
-                return Some(Box::new(machine) as Box<dyn Machine>);
+                return Some(MachineInstance::Tracker(machine));
             }
             let mut machine = machines::create_machine(machine_name)?;
             machine.init(sample_rate);
@@ -131,7 +130,7 @@ impl Engine {
     }
 
     /// Create an engine with pre-built machines (allows external machine injection).
-    pub fn with_machines(song: Song, sample_rate: u32, machines: Vec<Option<Box<dyn Machine>>>) -> Self {
+    pub fn with_machines(song: Song, sample_rate: u32, machines: Vec<Option<MachineInstance>>) -> Self {
         let tempo = song.initial_tempo;
         let speed = song.initial_speed;
         let rows_per_beat = song.rows_per_beat as u32;
@@ -373,10 +372,13 @@ impl Engine {
         while offset < total_frames {
             // Drain events at current time
             self.drain_all_sources(self.current_time);
-            for i in 0..self.event_buf.len() {
-                let event = self.event_buf[i].clone();
-                self.dispatch_event(&event);
+            // Move the buffer out so dispatch can mutably borrow the engine
+            // without cloning events. Restore the original allocation afterward.
+            let events = core::mem::take(&mut self.event_buf);
+            for event in &events {
+                self.dispatch_event(event);
             }
+            self.event_buf = events;
 
             // Find sub-block size: frames until next tick boundary, capped by buffer capacity
             let remaining = total_frames - offset;
@@ -449,7 +451,7 @@ impl Engine {
     }
 
     /// Replace a machine at the given node ID, initializing with current sample rate.
-    pub fn replace_machine(&mut self, node_id: u16, mut machine: Box<dyn Machine>) {
+    pub fn replace_machine(&mut self, node_id: u16, mut machine: MachineInstance) {
         machine.init(self.sample_rate);
         if let Some(slot) = self.machines.get_mut(node_id as usize) {
             *slot = Some(machine);
@@ -458,7 +460,7 @@ impl Engine {
 
     /// Get a reference to a machine by node ID (for testing).
     pub fn machine(&self, node_id: u16) -> Option<&dyn Machine> {
-        self.machines.get(node_id as usize)?.as_deref()
+        self.machines.get(node_id as usize)?.as_ref().map(|m| m as &dyn Machine)
     }
 
     /// Get a reference to the song.

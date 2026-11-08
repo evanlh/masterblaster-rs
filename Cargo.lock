@@ -1564,6 +1564,7 @@ dependencies = [
  "assert_no_alloc",
  "criterion",
  "heapless",
+ "mb-faust",
  "mb-ir",
 ]
 

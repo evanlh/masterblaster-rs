@@ -5,7 +5,7 @@ mod tests {
     use crate::compiler;
     use crate::faust_machine::FaustMachine;
     use mb_ir::{AudioBuffer, AudioStream};
-    use mb_engine::machine::Machine;
+    use mb_ir::machine::Machine;
 
     #[test]
     fn compile_passthrough_smoke() {

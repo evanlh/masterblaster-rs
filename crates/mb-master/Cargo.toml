@@ -6,7 +6,7 @@ description = "Headless controller for masterblaster tracker"
 
 [features]
 alloc_check = ["mb-engine/alloc_check", "dep:assert_no_alloc"]
-faust = ["dep:mb-faust"]
+faust = ["dep:mb-faust", "mb-engine/faust"]
 
 [dependencies]
 mb-ir = { workspace = true }

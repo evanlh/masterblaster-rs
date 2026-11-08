@@ -5,7 +5,7 @@
 
 use mb_audio::{AudioOutput, CpalOutput};
 use mb_engine::Engine;
-use mb_engine::machine::Machine;
+use mb_engine::machine::{Machine, MachineInstance};
 use mb_ir::BLOCK_SIZE;
 use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Producer, Split};
@@ -54,7 +54,7 @@ pub struct Controller {
     active_song: Option<Song>,
     playback: Option<PlaybackHandle>,
     /// Machines pre-built at load time (avoids JIT compilation on the audio thread).
-    machines: Vec<Option<Box<dyn Machine>>>,
+    machines: Vec<Option<MachineInstance>>,
 }
 
 struct PlaybackHandle {
@@ -444,7 +444,7 @@ fn rebuild_track_sequences(song: &mut Song, track_idx: usize, clip_idx: u16) {
 /// Machines are built at `DEFAULT_SAMPLE_RATE` on load. Before use they are
 /// re-initialized at the actual rate (recomputing rate-dependent coefficients)
 /// and node parameters are re-applied, since `Machine::init` may reset them.
-fn finalize_machines(song: &Song, machines: &mut [Option<Box<dyn Machine>>], sample_rate: u32) {
+fn finalize_machines(song: &Song, machines: &mut [Option<MachineInstance>], sample_rate: u32) {
     for (node, slot) in song.graph.nodes.iter().zip(machines.iter_mut()) {
         if !matches!(&node.node_type, mb_ir::NodeType::Machine { .. }) {
             continue;
@@ -460,12 +460,12 @@ fn finalize_machines(song: &Song, machines: &mut [Option<Box<dyn Machine>>], sam
 /// Build machines for a song, replacing passthrough with Faust implementations when available.
 /// Build machines for a song, replacing passthrough with Faust implementations when available.
 #[cfg(not(feature = "faust"))]
-fn build_machines(song: &Song, sample_rate: u32) -> Vec<Option<Box<dyn mb_engine::machine::Machine>>> {
+fn build_machines(song: &Song, sample_rate: u32) -> Vec<Option<MachineInstance>> {
     mb_engine::init_machines(song, sample_rate)
 }
 
 #[cfg(feature = "faust")]
-fn build_machines(song: &Song, sample_rate: u32) -> Vec<Option<Box<dyn mb_engine::machine::Machine>>> {
+fn build_machines(song: &Song, sample_rate: u32) -> Vec<Option<MachineInstance>> {
     let mut machines = mb_engine::init_machines(song, sample_rate);
     for (i, node) in song.graph.nodes.iter().enumerate() {
         if let mb_ir::NodeType::Machine { machine_name, .. } = &node.node_type {
@@ -477,7 +477,7 @@ fn build_machines(song: &Song, sample_rate: u32) -> Vec<Option<Box<dyn mb_engine
                     }
                     eprintln!("[Faust] node {}: \"{}\" -> Faust DSP ({} params)",
                         i, machine_name, node.parameters.len());
-                    machines[i] = Some(m);
+                    machines[i] = Some(MachineInstance::Faust(m));
                 }
                 None => {
                     eprintln!("[Faust] node {}: \"{}\" -> passthrough (no Faust impl)",
@@ -510,7 +510,7 @@ fn render_song_to_wav(song: Song, sample_rate: u32, max_seconds: u32) -> Vec<u8>
 
 fn audio_thread(
     song: Song,
-    machines: Vec<Option<Box<dyn Machine>>>,
+    machines: Vec<Option<MachineInstance>>,
     stop_signal: Arc<AtomicBool>,
     current_time: Arc<AtomicU64>,
     finished: Arc<AtomicBool>,

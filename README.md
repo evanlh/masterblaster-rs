@@ -93,6 +93,9 @@ BMX files will still load and play — unimplemented Buzz machines fall back to 
 
 ## Project structure
 
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the crate dependency tree and the
+`no_std`, realtime allocation, threading, and platform constraints at each layer.
+
 ```
 masterblaster-rs/
 ├── src/
@@ -104,6 +107,7 @@ masterblaster-rs/
 │   ├── mb-engine/            # Playback engine (mixer, scheduler, machines)
 │   ├── mb-audio/             # Audio output (cpal backend)
 │   ├── mb-formats/           # Format parsers (MOD, BMX)
+│   ├── mb-faust/             # Optional Faust JIT machines
 │   └── mb-master/            # Controller (shared API for GUI + CLI)
 ├── tests/                    # Integration tests
 │   └── fixtures/{mod,bmx}/   # Test fixture files

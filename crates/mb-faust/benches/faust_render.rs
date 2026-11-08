@@ -13,8 +13,10 @@
 //! Run with: `cargo bench -p mb-faust --bench faust_render`
 
 use criterion::{criterion_group, criterion_main, Criterion};
+use mb_engine::machine::MachineInstance;
 use mb_engine::Engine;
 use mb_faust::{create_faust_machine, faust_machine::FaustMachine};
+use mb_ir::machine::Machine;
 use mb_ir::{
     build_tracks, AudioBuffer, AudioStream, Cell, ChannelSettings, Instrument, NodeType, Note,
     OrderEntry, Pattern, Sample, SampleData, Song, BLOCK_SIZE,
@@ -155,7 +157,7 @@ fn build_engine(effect_names: &[&str], parallel: bool) -> Engine {
         if let NodeType::Machine { machine_name, is_tracker: false } = &node.node_type {
             if let Some(mut m) = create_faust_machine(machine_name) {
                 m.init(SAMPLE_RATE);
-                machines[i] = Some(m);
+                machines[i] = Some(MachineInstance::Faust(m));
             }
         }
     }
@@ -173,6 +175,7 @@ fn faust_machine(name: &str, source: &str) -> FaustMachine {
 /// Benchmark a single `FaustMachine::render` call for `frames` frames.
 fn bench_faust_render_one(c: &mut Criterion, id: &str, name: &str, source: &str, frames: u16) {
     let mut machine = faust_machine(name, source);
+    machine.init(SAMPLE_RATE);
     let mut buf = AudioBuffer::new(2, frames);
     c.bench_function(&format!("faust_render_{id}_{frames}f"), |b| {
         b.iter(|| machine.render(&mut buf));
