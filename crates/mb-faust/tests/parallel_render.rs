@@ -30,6 +30,9 @@ use mb_ir::{
 const SAMPLE_RATE: u32 = 44100;
 const PATTERN_ROWS: u16 = 64;
 const NUM_CHANNELS: u8 = 4;
+/// Parallel effect branches (wide enough that `expensive × frames` clears the
+/// engine's `MIN_PARALLEL_WORK` gate at full 256-frame blocks).
+const EFFECT_BRANCHES: usize = 6;
 /// Blocks rendered per comparison (256 frames each ≈ 5.8 ms; crosses many
 /// tick boundaries at the default tempo).
 const BLOCKS: usize = 64;
@@ -78,8 +81,9 @@ fn effect_node(name: &str) -> NodeType {
     NodeType::Machine { machine_name: name.to_string(), is_tracker: false }
 }
 
-/// Tracker → {WahPro2, Reverb 2} → Master: the effect level holds two
-/// expensive machines and is the parallel target.
+/// Tracker → {WahPro2, Reverb 2} × BRANCH_PAIRS → Master: the effect level
+/// holds `EFFECT_BRANCHES` expensive machines, clearing both the
+/// expensive-count and estimated-work gates for parallel dispatch.
 fn build_song() -> Song {
     let mut song = Song::new("parallel-render-test");
 
@@ -105,7 +109,8 @@ fn build_song() -> Song {
         machine_name: "Tracker".to_string(),
         is_tracker: true,
     });
-    for name in ["FSM WahPro2", "Jeskola Reverb 2"] {
+    for i in 0..EFFECT_BRANCHES {
+        let name = if i % 2 == 0 { "FSM WahPro2" } else { "Jeskola Reverb 2" };
         let fx = song.graph.add_node(effect_node(name));
         song.graph.connect(tracker, fx);
         song.graph.connect(fx, 0);
@@ -117,20 +122,20 @@ fn build_song() -> Song {
     song
 }
 
-/// Build a playing engine with the two effect nodes replaced by Faust DSPs.
-/// `workers == 0` forces serial rendering; `workers > 0` forces that many
-/// pool workers. All JIT compilation happens here, on the calling thread,
-/// before any render.
+/// Build a playing engine with the effect nodes replaced by Faust DSPs
+/// (alternating WahPro2 / Reverb 2). `workers == 0` forces serial rendering;
+/// `workers > 0` forces that many pool workers. All JIT compilation happens
+/// here, on the calling thread, before any render.
 fn build_engine(workers: usize) -> Engine {
     let song = build_song();
     let mut machines = mb_engine::init_machines(&song, SAMPLE_RATE);
     let dsp = [("parallel-wahpro2", WAHPRO2), ("parallel-reverb2", REVERB2)];
-    let mut next_dsp = 0;
+    let mut next_dsp = 0usize;
     for (i, node) in song.graph.nodes.iter().enumerate() {
         if !matches!(&node.node_type, NodeType::Machine { is_tracker: false, .. }) {
             continue;
         }
-        let (name, source) = dsp[next_dsp];
+        let (name, source) = dsp[next_dsp % dsp.len()];
         next_dsp += 1;
         let mut m = FaustMachine::from_source_cached(name, source).expect("compile Faust DSP");
         m.init(SAMPLE_RATE);
@@ -185,13 +190,13 @@ fn parallel_render_is_alloc_free_including_workers() {
 
 #[test]
 fn parallel_tracker_render_is_alloc_free() {
-    // Same guarded steady state without any Faust involvement: two Tracker
-    // machines form the wide expensive level. Isolates the pool machinery
-    // from the DSP adapter.
+    // Same guarded steady state without any Faust involvement: six side-by-side
+    // Tracker machines form a wide expensive level that clears both parallel
+    // gates. Isolates the pool machinery from the DSP adapter.
     use mb_ir::{Event, EventPayload, EventTarget, MusicalTime};
 
     let mut song = Song::new("tracker-parallel-alloc");
-    for i in 0..NUM_CHANNELS {
+    for i in 0..EFFECT_BRANCHES as u8 {
         song.channels.push(ChannelSettings {
             initial_pan: if i % 2 == 0 { -64 } else { 64 },
             initial_vol: 64,
@@ -207,27 +212,27 @@ fn parallel_tracker_render_is_alloc_free() {
     inst.set_single_sample(0);
     song.instruments.push(inst);
 
-    let t1 = song.graph.add_node(NodeType::Machine {
-        machine_name: "Tracker 1".to_string(),
-        is_tracker: true,
-    });
-    let t2 = song.graph.add_node(NodeType::Machine {
-        machine_name: "Tracker 2".to_string(),
-        is_tracker: true,
-    });
-    song.graph.connect(t1, 0);
-    song.graph.connect(t2, 0);
-    song.tracks.push(mb_ir::Track::new(Some(t1), 0, 2));
-    song.tracks.push(mb_ir::Track::new(Some(t2), 2, 2));
+    let mut tracker_nodes = Vec::new();
+    for t in 0..EFFECT_BRANCHES {
+        let id = song.graph.add_node(NodeType::Machine {
+            machine_name: format!("Tracker {t}"),
+            is_tracker: true,
+        });
+        song.graph.connect(id, 0);
+        tracker_nodes.push(id);
+    }
+    for (i, &node) in tracker_nodes.iter().enumerate() {
+        song.tracks.push(mb_ir::Track::new(Some(node), i as u8, 1));
+    }
 
     let mut engine = Engine::new(song, SAMPLE_RATE);
     engine.schedule_song(); // reserves the event buffer for guarded renders
     engine.play();
-    for (node, note) in [(t1, 48u8), (t2, 55)] {
+    for (i, &node) in tracker_nodes.iter().enumerate() {
         engine.schedule(Event::new(
             MusicalTime::zero(),
             EventTarget::NodeChannel(node, 0),
-            EventPayload::NoteOn { note, velocity: 64, instrument: 1 },
+            EventPayload::NoteOn { note: 48 + i as u8 * 2, velocity: 64, instrument: 1 },
         ));
     }
     engine.set_render_workers(2);

@@ -193,11 +193,27 @@ fn bench_faust_render(c: &mut Criterion) {
 
 /// Benchmark a full engine rendering `BLOCKS_PER_ITER` blocks, either a deep
 /// serial chain or parallel branches of the given effect names.
-fn bench_faust_engine(c: &mut Criterion, id: &str, effect_names: &[&str], parallel: bool) {
+///
+/// `workers` forces the render-pool worker count via
+/// `Engine::set_render_workers` (`None` keeps the engine's auto-sized pool;
+/// `Some(0)` forces fully serial rendering).
+fn bench_faust_engine(
+    c: &mut Criterion,
+    id: &str,
+    effect_names: &[&str],
+    parallel: bool,
+    workers: Option<usize>,
+) {
     let names: Vec<&str> = effect_names.to_vec();
     c.bench_function(&format!("faust_engine_{id}"), |b| {
         b.iter_batched(
-            || build_engine(&names, parallel),
+            || {
+                let mut engine = build_engine(&names, parallel);
+                if let Some(n) = workers {
+                    engine.set_render_workers(n);
+                }
+                engine
+            },
             |mut engine| {
                 let mut buf = [[0.0f32; 2]; BLOCK_SIZE];
                 for _ in 0..BLOCKS_PER_ITER {
@@ -215,16 +231,25 @@ fn fx_names(n: usize) -> Vec<&'static str> {
 }
 
 /// Engine-level benchmarks: deep serial chains and parallel branches.
+///
+/// Deep chains have singleton levels (no M1 win possible) and run on the
+/// engine's automatic settings as no-regression guards. The parallel
+/// topologies sweep forced worker counts — serial vs 1/2/3 workers — which
+/// is the direct M1 scaling measurement (design 026 verification 7).
 fn bench_faust_engine_topologies(c: &mut Criterion) {
     bench_faust_engine(
         c,
         "deep_4",
         &["FSM WahPro2", "Jeskola Reverb 2", "Jeskola Filter 2", "Jeskola Freeverb"],
         false,
+        None,
     );
-    bench_faust_engine(c, "deep_8", &fx_names(8), false);
-    bench_faust_engine(c, "parallel_4", &fx_names(4), true);
-    bench_faust_engine(c, "parallel_8", &fx_names(8), true);
+    bench_faust_engine(c, "deep_8", &fx_names(8), false, None);
+    for (id, names) in [("parallel_4", fx_names(4)), ("parallel_8", fx_names(8))] {
+        for (suffix, workers) in [("serial", 0), ("w1", 1), ("w2", 2), ("w3", 3)] {
+            bench_faust_engine(c, &format!("{id}_{suffix}"), &names, true, Some(workers));
+        }
+    }
 }
 
 criterion_group!(

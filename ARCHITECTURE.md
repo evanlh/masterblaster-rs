@@ -64,7 +64,13 @@ dependency; there is no runtime package cycle.
 
 - **Purpose:** Scheduling, tick/event processing, channel playback, graph traversal,
   mixing, and built-in machines. Hot-path machine calls use the closed
-  `MachineInstance` enum rather than trait objects.
+  `MachineInstance` enum rather than trait objects. The graph renders as precomputed
+  topological levels: each level gathers into per-node work buffers, renders them,
+  and swaps into `node_outputs`. Under `std`, levels with enough estimated work
+  dispatch to a small persistent render pool (`pool.rs`, design 026 M1) created at
+  engine construction; workers run only `MachineInstance::render` on disjoint
+  machine/buffer pairs between level barriers, and cyclic graphs, narrow levels, and
+  small sub-blocks stay serial.
 - **Dependencies:** `mb-ir` and `heapless`; optionally `assert_no_alloc` and
   `mb-faust`. The `faust` feature implies `std`.
 - **Restrictions:** The non-Faust engine is intended to remain `no_std + alloc`; use
@@ -72,6 +78,11 @@ dependency; there is no runtime package cycle.
   `render_block` and everything it calls must not heap-allocate. Preallocate event
   and audio buffers, and use `alloc_check` plus `tests/alloc_free.rs` to enforce the
   boundary. Initialization, song loading, and explicitly offline APIs may allocate.
+  The render pool extends the boundary to worker threads: pool threads, job slots,
+  and all sync objects (including the lazily allocated pthread objects inside std
+  `Mutex`/`Condvar`, warmed at construction) exist before the audio loop enters its
+  guard, and under `alloc_check` every job body carries its own guard because the
+  assertion's thread-local state does not cross threads.
 
 ### `mb-formats`
 
