@@ -45,6 +45,79 @@ pub struct Engine {
     machines: Vec<Option<MachineInstance>>,
     /// Per-node bypass flags (indexed by NodeId).
     node_bypass: Vec<bool>,
+    /// Persistent workers for level-parallel rendering; `None` renders every
+    /// level serially on the audio thread (design 026 M1).
+    #[cfg(feature = "std")]
+    pool: Option<crate::pool::RenderPool>,
+    /// Reusable job list for the current level (parallel path only), reserved
+    /// to the widest level so publishing never allocates.
+    #[cfg(feature = "std")]
+    job_buf: Vec<crate::pool::RenderJob>,
+}
+
+/// Minimum sub-block frames for level-parallel rendering: below this, worker
+/// wake + barrier latency exceeds the serial render cost, and 1-frame offline
+/// `render_frame()` blocks stay serial (design 026 M1).
+#[cfg(feature = "std")]
+const MIN_PARALLEL_FRAMES: usize = 64;
+
+/// Cap for automatically spawned render workers. The audio thread runs jobs
+/// too, so total executors is workers + 1.
+#[cfg(feature = "std")]
+const AUTO_MAX_WORKERS: usize = 3;
+
+/// Machines worth waking workers for: their per-block DSP cost dominates the
+/// graph walk. Passthrough/AmigaFilter-only levels stay serial.
+#[cfg(feature = "std")]
+fn is_expensive(machine: &MachineInstance) -> bool {
+    match machine {
+        MachineInstance::Tracker(_) => true,
+        #[cfg(feature = "faust")]
+        MachineInstance::Faust(_) => true,
+        _ => false,
+    }
+}
+
+/// Decide the level-parallel worker pool at engine construction (design 026 M1).
+///
+/// Returns `None` — everything renders serially — for cyclic graphs, graphs
+/// whose levels are all singletons, graphs with no level holding at least two
+/// expensive (Tracker/Faust) machines, single-core machines, and on thread
+/// spawn failure. All threads and job slots are allocated here, before the
+/// audio loop enters its allocation guard.
+#[cfg(feature = "std")]
+fn auto_pool(
+    graph_state: &GraphState,
+    machines: &[Option<MachineInstance>],
+) -> Option<crate::pool::RenderPool> {
+    if graph_state.cyclic || graph_state.max_level_width < 2 {
+        return None;
+    }
+    let wide_expensive_level = graph_state.topo_levels.iter().any(|level| {
+        level
+            .iter()
+            .filter(|&&node| {
+                machines
+                    .get(node as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(is_expensive)
+            })
+            .count()
+            >= 2
+    });
+    if !wide_expensive_level {
+        return None;
+    }
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let workers = AUTO_MAX_WORKERS
+        .min(graph_state.max_level_width - 1)
+        .min(cores.saturating_sub(1));
+    if workers == 0 {
+        return None;
+    }
+    crate::pool::RenderPool::new(workers, graph_state.max_level_width)
 }
 
 /// Find the channel settings slice for a tracker node from the song's tracks.
@@ -137,6 +210,11 @@ impl Engine {
         let graph_state = GraphState::from_graph(&song.graph);
         let node_bypass = vec![false; song.graph.nodes.len()];
 
+        #[cfg(feature = "std")]
+        let pool = auto_pool(&graph_state, &machines);
+        #[cfg(feature = "std")]
+        let job_buf = Vec::with_capacity(graph_state.max_level_width);
+
         let mut engine = Self {
             song,
             graph_state,
@@ -155,6 +233,10 @@ impl Engine {
             song_end_time: None,
             machines,
             node_bypass,
+            #[cfg(feature = "std")]
+            pool,
+            #[cfg(feature = "std")]
+            job_buf,
         };
 
         engine.update_samples_per_tick();
@@ -395,7 +477,60 @@ impl Engine {
     }
 
     /// Run every renderable machine in a level, in level order.
-    fn render_level_machines(&mut self, level_idx: usize, _frames: usize) {
+    ///
+    /// A level with at least two expensive (Tracker/Faust) jobs and enough
+    /// frames to amortize worker wake + barrier latency runs on the worker
+    /// pool when one exists; every other level renders serially on the audio
+    /// thread (design 026 M1 fallbacks).
+    fn render_level_machines(&mut self, level_idx: usize, frames: usize) {
+        #[cfg(feature = "std")]
+        if frames >= MIN_PARALLEL_FRAMES && self.run_level_parallel(level_idx) {
+            return;
+        }
+        #[cfg(not(feature = "std"))]
+        let _ = frames;
+        self.run_level_serial(level_idx);
+    }
+
+    /// Build the level's job list and dispatch it to the worker pool.
+    ///
+    /// Returns `false` — nothing dispatched — when the level should render
+    /// serially: no pool, fewer than two jobs, or fewer than two expensive
+    /// jobs (passthrough-only width is not a reason to wake workers).
+    #[cfg(feature = "std")]
+    fn run_level_parallel(&mut self, level_idx: usize) -> bool {
+        let Some(pool) = self.pool.as_ref() else {
+            return false;
+        };
+        self.job_buf.clear();
+        let mut expensive = 0usize;
+        let level_len = self.graph_state.topo_levels[level_idx].len();
+        for li in 0..level_len {
+            let ni = self.graph_state.topo_levels[level_idx][li] as usize;
+            if !self.is_machine_node(ni) || self.is_bypassed(ni) {
+                continue;
+            }
+            let Some(machine) = self.machines.get_mut(ni).and_then(Option::as_mut) else {
+                continue;
+            };
+            if is_expensive(machine) {
+                expensive += 1;
+            }
+            let buffer = &mut self.graph_state.work[ni];
+            self.job_buf.push(crate::pool::RenderJob::new(machine, buffer));
+        }
+        if self.job_buf.len() < 2 || expensive < 2 {
+            return false;
+        }
+        // Workers touch the machines and work buffers behind the raw job
+        // pointers; the completion barrier inside `run_level` hands exclusive
+        // ownership back before this function returns (see pool module docs).
+        pool.run_level(&self.job_buf);
+        true
+    }
+
+    /// Render every machine of a level serially, in level order.
+    fn run_level_serial(&mut self, level_idx: usize) {
         let level_len = self.graph_state.topo_levels[level_idx].len();
         for li in 0..level_len {
             let ni = self.graph_state.topo_levels[level_idx][li] as usize;
@@ -552,6 +687,43 @@ impl Engine {
         if let Some(slot) = self.machines.get_mut(node_id as usize) {
             *slot = Some(machine);
         }
+    }
+
+    /// Set the number of worker threads used for level-parallel rendering
+    /// (design 026 M1).
+    ///
+    /// `0` forces fully serial rendering; `n > 0` replaces the auto-sized
+    /// pool with exactly `min(n, pool::MAX_RENDER_WORKERS)` persistent
+    /// workers. Even with workers configured, levels with fewer than two
+    /// expensive (Tracker/Faust) jobs and sub-blocks narrower than
+    /// `MIN_PARALLEL_FRAMES` render serially, and cyclic graphs always take
+    /// the serial legacy path.
+    ///
+    /// Setup-time API: spawning threads allocates, so call this before
+    /// playback starts or outside the audio allocation guard.
+    #[cfg(feature = "std")]
+    pub fn set_render_workers(&mut self, workers: usize) {
+        self.pool = None; // drop joins the old workers
+        if workers > 0 && !self.graph_state.cyclic {
+            let n = workers.min(crate::pool::MAX_RENDER_WORKERS);
+            self.pool = crate::pool::RenderPool::new(n, self.graph_state.max_level_width);
+        }
+    }
+
+    /// Number of active render workers; 0 means every level renders serially.
+    #[cfg(feature = "std")]
+    pub fn render_workers(&self) -> usize {
+        self.pool.as_ref().map_or(0, |p| p.workers())
+    }
+
+    /// No-op on `no_std` builds: the level-parallel pool requires OS threads.
+    #[cfg(not(feature = "std"))]
+    pub fn set_render_workers(&mut self, _workers: usize) {}
+
+    /// Always 0 on `no_std` builds (no worker pool).
+    #[cfg(not(feature = "std"))]
+    pub fn render_workers(&self) -> usize {
+        0
     }
 
     /// Get a reference to a machine by node ID (for testing).
@@ -820,5 +992,233 @@ mod tests {
         let song = song_with_sample(vec![127; 1000], 64);
         let mut engine = Engine::new(song, SAMPLE_RATE);
         engine.apply_edits(&[Edit::SetNodeBypass { node: 999, bypassed: true }]);
+    }
+
+    // === Level-parallel rendering tests (design 026 M1) ===
+
+    use mb_ir::find_machine_node;
+
+    /// Block-size sequence crossing tick boundaries (tick = 882 frames at the
+    /// default 125 BPM) and both sides of `MIN_PARALLEL_FRAMES`.
+    const MIXED_BLOCK_LENS: [usize; 8] = [256, 8, 64, 63, 256, 1, 255, 128];
+
+    /// Song with two Tracker machines side by side feeding the shared
+    /// AmigaFilter: levels [Tracker2, Tracker] → [Filter] → [Master]. The
+    /// two-tracker level is the "wide expensive" case that both the auto pool
+    /// and the parallel dispatch path target.
+    fn two_tracker_song() -> Song {
+        let mut song = Song::with_channels("parallel-test", 2); // Master 0, Filter 1, Tracker 2
+        let filter = find_machine_node(&song.graph).expect("filter node");
+        let tracker2 = song.graph.add_node(NodeType::Machine {
+            machine_name: alloc::string::String::from("Tracker 2"),
+            is_tracker: true,
+        });
+        song.graph.connect(tracker2, filter);
+
+        let mut sample = Sample::new("ramp");
+        sample.data = SampleData::Mono8((0..4000).map(|i| (((i * 7) % 200) - 100) as i8).collect());
+        sample.default_volume = 64;
+        sample.c4_speed = 8363;
+        song.samples.push(sample);
+
+        let mut inst = Instrument::new("ramp inst");
+        inst.set_single_sample(0);
+        song.instruments.push(inst);
+
+        let tracker1 = find_tracker_node(&song.graph).expect("tracker node");
+        song.tracks.push(mb_ir::Track::new(Some(tracker1), 0, 1));
+        song.tracks.push(mb_ir::Track::new(Some(tracker2), 1, 1));
+        song
+    }
+
+    /// The two tracker node ids of `two_tracker_song`, in track order.
+    fn tracker_nodes(song: &Song) -> (u16, u16) {
+        (
+            find_tracker_node(&song.graph).expect("tracker node"),
+            song.tracks[1].machine_node.expect("tracker2 node"),
+        )
+    }
+
+    /// Play both trackers: NoteOn now, plus a second note three ticks in
+    /// (tick 3 = sub_beat SUB_BEAT_UNIT/8) to cross event dispatch mid-render.
+    fn start_two_tracker_playback(engine: &mut Engine, song: &Song) {
+        let (t1, t2) = tracker_nodes(song);
+        engine.play();
+        for (node, note) in [(t1, 48u8), (t2, 55)] {
+            engine.schedule(Event::new(
+                engine.position(),
+                EventTarget::NodeChannel(node, 0),
+                EventPayload::NoteOn { note, velocity: 64, instrument: 1 },
+            ));
+        }
+        engine.schedule(Event::new(
+            MusicalTime { beat: 0, sub_beat: SUB_BEAT_UNIT / 8 },
+            EventTarget::NodeChannel(t1, 0),
+            EventPayload::NoteOn { note: 60, velocity: 64, instrument: 1 },
+        ));
+    }
+
+    /// Render one pass of `MIXED_BLOCK_LENS`, appending to `out`.
+    fn render_mixed_pass(engine: &mut Engine, out: &mut Vec<[f32; 2]>) {
+        for len in MIXED_BLOCK_LENS {
+            let mut buf = vec![[0.0f32; 2]; len];
+            engine.render_block(&mut buf);
+            out.extend_from_slice(&buf);
+        }
+    }
+
+    /// Bit-exact f32 comparison with a frame-index diagnostic.
+    fn assert_frames_identical(actual: &[[f32; 2]], expected: &[[f32; 2]]) {
+        assert_eq!(actual.len(), expected.len(), "frame count differs");
+        for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(a[0].to_bits(), e[0].to_bits(), "frame {i} left differs ({a:?} vs {e:?})");
+            assert_eq!(a[1].to_bits(), e[1].to_bits(), "frame {i} right differs ({a:?} vs {e:?})");
+        }
+    }
+
+    /// Build a playing serial/parallel engine pair over `two_tracker_song`.
+    fn two_tracker_pair() -> (Song, Engine, Engine, Vec<[f32; 2]>, Vec<[f32; 2]>) {
+        let song = two_tracker_song();
+        let mut serial = Engine::new(song.clone(), SAMPLE_RATE);
+        serial.set_render_workers(0);
+        assert_eq!(serial.render_workers(), 0);
+        let mut parallel = Engine::new(song.clone(), SAMPLE_RATE);
+        parallel.set_render_workers(2);
+        assert_eq!(parallel.render_workers(), 2);
+        start_two_tracker_playback(&mut serial, &song);
+        start_two_tracker_playback(&mut parallel, &song);
+        (song, serial, parallel, Vec::new(), Vec::new())
+    }
+
+    #[test]
+    fn parallel_matches_serial_exactly() {
+        let (_song, mut serial, mut parallel, mut out_s, mut out_p) = two_tracker_pair();
+        for _ in 0..5 {
+            render_mixed_pass(&mut serial, &mut out_s);
+            render_mixed_pass(&mut parallel, &mut out_p);
+        }
+        assert!(out_s.iter().any(is_nonsilent), "expected audio output");
+        assert_frames_identical(&out_p, &out_s);
+    }
+
+    #[test]
+    fn parallel_bypass_mid_render_stays_exact() {
+        let (song, mut serial, mut parallel, mut out_s, mut out_p) = two_tracker_pair();
+        let (_t1, t2) = tracker_nodes(&song);
+
+        for pass in 0..4 {
+            if pass == 2 {
+                let edit = [Edit::SetNodeBypass { node: t2, bypassed: true }];
+                serial.apply_edits(&edit);
+                parallel.apply_edits(&edit);
+            }
+            render_mixed_pass(&mut serial, &mut out_s);
+            render_mixed_pass(&mut parallel, &mut out_p);
+        }
+        assert_frames_identical(&out_p, &out_s);
+    }
+
+    #[test]
+    fn pool_restart_between_blocks_stays_exact() {
+        let (_song, mut serial, mut parallel, mut out_s, mut out_p) = two_tracker_pair();
+        for workers in [0usize, 2, 1, 0, 3, 2] {
+            parallel.set_render_workers(workers);
+            assert_eq!(parallel.render_workers(), workers);
+            render_mixed_pass(&mut serial, &mut out_s);
+            render_mixed_pass(&mut parallel, &mut out_p);
+        }
+        assert_frames_identical(&out_p, &out_s);
+    }
+
+    #[test]
+    fn auto_pool_only_for_wide_expensive_levels() {
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let expected_workers = if cores >= 2 { 1 } else { 0 }; // width 2 → width-1
+
+        // Wide expensive level (two trackers): auto pool spawns.
+        let wide = Engine::new(two_tracker_song(), SAMPLE_RATE);
+        assert_eq!(wide.render_workers(), expected_workers);
+
+        // Wide but cheap level (passthroughs): no workers spawned.
+        let mut cheap = song_with_sample(vec![127; 1000], 64);
+        let tracker = find_tracker_node(&cheap.graph).unwrap();
+        for _ in 0..3 {
+            let fx = cheap.graph.add_node(NodeType::Machine {
+                machine_name: alloc::string::String::from("Mystery FX"),
+                is_tracker: false,
+            });
+            cheap.graph.connect(tracker, fx);
+            cheap.graph.connect(fx, 0);
+        }
+        assert_eq!(Engine::new(cheap, SAMPLE_RATE).render_workers(), 0);
+
+        // Linear MOD-style chain: no wide level, no workers.
+        let linear = Engine::new(song_with_sample(vec![127; 1000], 64), SAMPLE_RATE);
+        assert_eq!(linear.render_workers(), 0);
+    }
+
+    #[test]
+    fn forced_workers_on_cheap_graph_stay_exact() {
+        // Passthrough width with a forced pool: every level falls back to
+        // serial (no expensive pair) but output must still match exactly.
+        let mut song = song_with_sample(vec![127; 2000], 64);
+        let tracker = find_tracker_node(&song.graph).unwrap();
+        for _ in 0..3 {
+            let fx = song.graph.add_node(NodeType::Machine {
+                machine_name: alloc::string::String::from("Mystery FX"),
+                is_tracker: false,
+            });
+            song.graph.connect(tracker, fx);
+            song.graph.connect(fx, 0);
+        }
+
+        let mut serial = Engine::new(song.clone(), SAMPLE_RATE);
+        serial.set_render_workers(0);
+        let mut parallel = Engine::new(song.clone(), SAMPLE_RATE);
+        parallel.set_render_workers(2);
+        assert_eq!(parallel.render_workers(), 2);
+
+        let mut out_s = Vec::new();
+        let mut out_p = Vec::new();
+        for engine in [&mut serial, &mut parallel] {
+            engine.play();
+            schedule_note(engine, &song, 48, 1);
+        }
+        for _ in 0..3 {
+            render_mixed_pass(&mut serial, &mut out_s);
+            render_mixed_pass(&mut parallel, &mut out_p);
+        }
+        assert!(out_s.iter().any(is_nonsilent), "expected audio output");
+        assert_frames_identical(&out_p, &out_s);
+    }
+
+    #[test]
+    fn cyclic_graph_forces_serial_legacy_path() {
+        // Detached A ↔ B cycle marks the graph cyclic: rendering must stay on
+        // the legacy serial path (partial topo order) and never spawn a pool,
+        // even when workers are explicitly requested.
+        let mut song = song_with_sample(vec![127; 2000], 64);
+        let a = song.graph.add_node(NodeType::Machine {
+            machine_name: alloc::string::String::from("A"),
+            is_tracker: false,
+        });
+        let b = song.graph.add_node(NodeType::Machine {
+            machine_name: alloc::string::String::from("B"),
+            is_tracker: false,
+        });
+        song.graph.connect(a, b);
+        song.graph.connect(b, a);
+
+        let mut engine = Engine::new(song.clone(), SAMPLE_RATE);
+        assert!(engine.graph_state.cyclic);
+        assert_eq!(engine.render_workers(), 0);
+        engine.set_render_workers(2);
+        assert_eq!(engine.render_workers(), 0, "cyclic graphs must not spawn workers");
+
+        engine.play();
+        schedule_note(&mut engine, &song, 48, 1);
+        let mut out = Vec::new();
+        render_mixed_pass(&mut engine, &mut out);
+        assert!(out.iter().any(is_nonsilent), "tracker chain still renders");
     }
 }
