@@ -58,6 +58,32 @@ mod tests {
         assert_eq!(buf.channel(1), &[0.5, 0.6, 0.7, 0.8]);
     }
 
+    /// Each feedback pass halves the state, so a tiny impulse walks down through
+    /// the subnormal range (below `f32::MIN_POSITIVE`) within a few dozen frames.
+    const HALVING_FEEDBACK_SOURCE: &str = "process = par(i, 2, + ~ *(0.5));";
+    const TINY_IMPULSE: f32 = 1.0e-30;
+    const FRAMES_PAST_SUBNORMAL_RANGE: u16 = 64;
+
+    fn halving_feedback_impulse_response() -> AudioBuffer {
+        let mut machine = FaustMachine::from_source("halving", HALVING_FEEDBACK_SOURCE).unwrap();
+        machine.init(44100);
+        let mut buffer = AudioBuffer::new(2, FRAMES_PAST_SUBNORMAL_RANGE);
+        buffer.channel_mut(0)[0] = TINY_IMPULSE;
+        buffer.channel_mut(1)[0] = TINY_IMPULSE;
+        machine.render(&mut buffer);
+        buffer
+    }
+
+    #[test]
+    fn feedback_tail_is_flushed_instead_of_going_subnormal() {
+        let buffer = halving_feedback_impulse_response();
+        let subnormal_count = (0..2)
+            .flat_map(|channel| buffer.channel(channel).to_vec())
+            .filter(|sample| sample.is_subnormal())
+            .count();
+        assert_eq!(subnormal_count, 0);
+    }
+
     #[test]
     fn gain_halves_amplitude() {
         let mut machine = FaustMachine::from_source("test", "process = *(0.5), *(0.5);").unwrap();
@@ -3000,9 +3026,14 @@ mod tests {
 
     // --- Machine-code disk cache tests ---
 
+    fn default_compile_arguments() -> Vec<String> {
+        crate::compiler::compile_arguments(None)
+    }
+
     #[test]
     fn cache_miss_returns_none() {
-        assert!(crate::cache::try_load("no-such-machine", "process = _;").is_none());
+        let arguments = default_compile_arguments();
+        assert!(crate::cache::try_load("no-such-machine", "process = _;", &arguments).is_none());
     }
 
     #[test]
@@ -3011,9 +3042,25 @@ mod tests {
         let source = "process = *(0.5), *(0.5); // cache round-trip marker";
         let dsp = crate::compiler::compile_cached(name, source, None).unwrap();
         assert_eq!(dsp.num_inputs, 2);
-        let factory = crate::cache::try_load(name, source)
+        let factory = crate::cache::try_load(name, source, &default_compile_arguments())
             .expect("factory should be cached after compile_cached");
         unsafe { crate::ffi::deleteCDSPFactory(factory); }
+    }
+
+    #[test]
+    fn cache_entry_is_not_reused_under_other_compile_arguments() {
+        let name = "cache_arguments_key";
+        let source = "process = *(0.25), *(0.25); // cache arguments-key marker";
+        crate::compiler::compile_cached(name, source, None).unwrap();
+        let other_arguments = vec!["-I/no/such/library".to_string()];
+        assert!(crate::cache::try_load(name, source, &other_arguments).is_none());
+    }
+
+    #[test]
+    fn compile_arguments_flush_denormals() {
+        let arguments = default_compile_arguments();
+        let flag_pairs: Vec<&[String]> = arguments.windows(2).collect();
+        assert!(flag_pairs.iter().any(|pair| pair[0] == "-ftz" && pair[1] == "2"));
     }
 
     // --- Argüelles KFlanger ---
