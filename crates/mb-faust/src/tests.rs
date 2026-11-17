@@ -386,6 +386,25 @@ mod tests {
     }
 
     #[test]
+    fn geonik_expression2_param_ordering_and_ranges() {
+        assert_params_match("geonik_expression2", "geonik_expression2.dsp", &[
+            ExpectedParam { label: "Drive",         min: 0.0, max: 128.0, init: 56.0 },
+            ExpectedParam { label: "Filter Env",    min: 0.0, max: 128.0, init: 64.0 },
+            ExpectedParam { label: "Hi Resonance",  min: 0.0, max: 128.0, init: 64.0 },
+            ExpectedParam { label: "Lo Resonance",  min: 0.0, max: 128.0, init: 8.0 },
+            ExpectedParam { label: "Attack",        min: 0.0, max: 106.0, init: 20.0 },
+            ExpectedParam { label: "Release",       min: 0.0, max: 106.0, init: 48.0 },
+        ]);
+    }
+
+    #[test]
+    fn geonik_expression2_set_param_follows_bmx_order() {
+        assert_set_param_routes("geonik_expression2", "geonik_expression2.dsp", &[
+            "Drive", "Filter Env", "Hi Resonance", "Lo Resonance", "Attack", "Release",
+        ]);
+    }
+
+    #[test]
     fn wahpro2_set_param_follows_bmx_order() {
         assert_set_param_routes("wahpro2", "wahpro2.dsp", &[
             "Cutoff", "Resonance", "Filter", "LFO rate", "LFO mod", "LFO Shape", "Inertia", "Set phase",
