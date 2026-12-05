@@ -91,11 +91,11 @@ unsafe extern "C" fn cb_slider(
 
 /// Convert FaustParam list to ParamInfo list for the Machine trait.
 /// Maps f32 range to i32 with 65535 resolution.
-pub fn to_param_infos(params: &[FaustParam]) -> Vec<mb_engine::machine::ParamInfo> {
+pub fn to_param_infos(params: &[FaustParam]) -> Vec<mb_ir::machine::ParamInfo> {
     params.iter().enumerate().map(|(i, p)| {
         let scale = if (p.max - p.min).abs() > f32::EPSILON { 65535.0 / (p.max - p.min) } else { 1.0 };
         let default = ((p.init - p.min) * scale) as i32;
-        mb_engine::machine::ParamInfo::new(i as u16, &p.label, 0, 65535, default)
+        mb_ir::machine::ParamInfo::new(i as u16, &p.label, 0, 65535, default)
     }).collect()
 }
 

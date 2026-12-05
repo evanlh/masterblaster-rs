@@ -16,6 +16,8 @@ mod graph_state;
 pub mod machine;
 pub mod machines;
 mod mixer;
+#[cfg(feature = "std")]
+mod pool;
 pub mod scheduler;
 
 pub use channel::ChannelState;

@@ -11,27 +11,51 @@ pub struct GraphState {
     pub node_outputs: Vec<AudioBuffer>,
     /// Pre-computed topological traversal order (sources first, Master last).
     pub topo_order: Vec<NodeId>,
-    /// Scratch buffer for gather_inputs (avoids borrow conflicts).
+    /// Kahn levels partitioning `topo_order`: nodes in level k only consume
+    /// outputs from levels < k, so every level renders as an independent set
+    /// (design 026 M1). Nodes keep their relative `topo_order` position.
+    pub topo_levels: Vec<Vec<NodeId>>,
+    /// True when the graph contains a cycle and `topo_order` is partial.
+    /// Cyclic graphs render through the legacy serial path.
+    pub cyclic: bool,
+    /// Width of the widest level; sizes per-level job storage and the worker pool.
+    pub max_level_width: usize,
+    /// Scratch buffer for gather_inputs on the legacy cyclic path.
     pub scratch: AudioBuffer,
+    /// Per-node work buffer (indexed by NodeId). Each level gathers inputs into
+    /// `work`, machines render it in place, then `work` swaps with
+    /// `node_outputs`. Disjoint per-node buffers are what make level-parallel
+    /// rendering safe, and the swap removes the old scratch→output copy (A6).
+    pub work: Vec<AudioBuffer>,
     /// Pre-indexed connections by destination node: `conn_by_dest[node_id] = [(from, gain)]`.
     /// Gains are precomputed to linear scale at init time.
     pub conn_by_dest: Vec<Vec<(NodeId, f32)>>,
 }
 
 impl GraphState {
-    /// Build graph state from an AudioGraph, computing the topological order
-    /// and pre-indexing connections by destination with precomputed gains.
+    /// Build graph state from an AudioGraph, computing the topological order,
+    /// its level partition, and pre-indexing connections by destination with
+    /// precomputed gains. All sorting and allocation happen here, never during
+    /// rendering.
     pub fn from_graph(graph: &AudioGraph) -> Self {
         let topo_order = topological_sort(graph);
         let n = graph.nodes.len();
         let conn_by_dest = index_connections_by_dest(graph, n);
+        let (topo_levels, cyclic) = compute_levels(&conn_by_dest, &topo_order, n);
+        let max_level_width = topo_levels.iter().map(Vec::len).max().unwrap_or(0);
         let frames = BLOCK_SIZE as u16;
         Self {
             node_outputs: (0..n)
                 .map(|_| AudioBuffer::new(2, frames))
                 .collect(),
             topo_order,
+            topo_levels,
+            cyclic,
+            max_level_width,
             scratch: AudioBuffer::new(2, frames),
+            work: (0..n)
+                .map(|_| AudioBuffer::new(2, frames))
+                .collect(),
             conn_by_dest,
         }
     }
@@ -85,6 +109,40 @@ pub fn topological_sort(graph: &AudioGraph) -> Vec<NodeId> {
 
     // If result.len() < n, there's a cycle — return what we have (defensive)
     result
+}
+
+/// Partition `topo_order` into Kahn levels: `level(node) = 1 + max(level(preds))`,
+/// sources at level 0. Nodes within a level keep their relative `topo_order`
+/// position, so gathering and rendering a level in order is deterministic.
+///
+/// The second return value is `true` when `topo_order` is partial (the graph has
+/// a cycle); cycle-residual nodes are excluded from every level and the renderer
+/// keeps such graphs on the serial legacy path — no feedback semantics are
+/// invented for them (design 026 M1).
+fn compute_levels(
+    conn_by_dest: &[Vec<(NodeId, f32)>],
+    topo_order: &[NodeId],
+    node_count: usize,
+) -> (Vec<Vec<NodeId>>, bool) {
+    let cyclic = topo_order.len() < node_count;
+    let mut level_of = vec![0u32; node_count];
+    let mut levels: Vec<Vec<NodeId>> = Vec::new();
+    for &node in topo_order {
+        // Predecessors were already assigned their level (topo order).
+        let preds = conn_by_dest.get(node as usize).map(Vec::as_slice).unwrap_or(&[]);
+        let level = preds
+            .iter()
+            .filter(|&&(from, _)| (from as usize) < node_count)
+            .map(|&(from, _)| level_of[from as usize] + 1)
+            .max()
+            .unwrap_or(0);
+        level_of[node as usize] = level;
+        if levels.len() <= level as usize {
+            levels.resize(level as usize + 1, Vec::new());
+        }
+        levels[level as usize].push(node);
+    }
+    (levels, cyclic)
 }
 
 /// Convert wire gain to linear scale.
@@ -276,5 +334,151 @@ mod tests {
         let state = GraphState::from_graph(&graph);
         assert_eq!(state.node_outputs.len(), 5);
         assert_eq!(state.topo_order.len(), 5);
+        assert_eq!(state.work.len(), 5);
+        assert!(!state.cyclic);
+    }
+
+    // === Level partitioning (M1) ===
+
+    fn levels(graph: &AudioGraph) -> Vec<Vec<NodeId>> {
+        GraphState::from_graph(graph).topo_levels
+    }
+
+    #[test]
+    fn levels_linear_chain() {
+        // A → B → Master: one node per level, in chain order.
+        let mut graph = AudioGraph::with_master();
+        let a = graph.add_node(effect_node("A"));
+        let b = graph.add_node(effect_node("B"));
+        graph.connect(a, b);
+        graph.connect(b, 0);
+
+        assert_eq!(levels(&graph), vec![vec![a], vec![b], vec![0]]);
+    }
+
+    #[test]
+    fn levels_fan_out() {
+        // A → {B, C, D} → Master: the three effects share one level.
+        let mut graph = AudioGraph::with_master();
+        let a = graph.add_node(effect_node("A"));
+        let mut middle = Vec::new();
+        for name in ["B", "C", "D"] {
+            let id = graph.add_node(effect_node(name));
+            graph.connect(a, id);
+            graph.connect(id, 0);
+            middle.push(id);
+        }
+
+        let lv = levels(&graph);
+        assert_eq!(lv.len(), 3);
+        assert_eq!(lv[0], vec![a]);
+        assert_eq!(lv[1].len(), 3);
+        for id in &middle {
+            assert!(lv[1].contains(id));
+        }
+        assert_eq!(lv[2], vec![0]);
+        assert_eq!(GraphState::from_graph(&graph).max_level_width, 3);
+    }
+
+    #[test]
+    fn levels_diamond() {
+        // A → {B, C} → D → Master.
+        let mut graph = AudioGraph::with_master();
+        let a = graph.add_node(effect_node("A"));
+        let b = graph.add_node(effect_node("B"));
+        let c = graph.add_node(effect_node("C"));
+        let d = graph.add_node(effect_node("D"));
+        graph.connect(a, b);
+        graph.connect(a, c);
+        graph.connect(b, d);
+        graph.connect(c, d);
+        graph.connect(d, 0);
+
+        let lv = levels(&graph);
+        assert_eq!(lv.len(), 4);
+        assert_eq!(lv[0], vec![a]);
+        assert_eq!(lv[1].len(), 2);
+        assert!(lv[1].contains(&b) && lv[1].contains(&c));
+        assert_eq!(lv[2], vec![d]);
+        assert_eq!(lv[3], vec![0]);
+    }
+
+    #[test]
+    fn levels_longest_path_wins() {
+        // A → B → D and A → D: D sits one level below its deepest pred (B).
+        let mut graph = AudioGraph::with_master();
+        let a = graph.add_node(effect_node("A"));
+        let b = graph.add_node(effect_node("B"));
+        let d = graph.add_node(effect_node("D"));
+        graph.connect(a, b);
+        graph.connect(a, d);
+        graph.connect(b, d);
+        graph.connect(d, 0);
+
+        let lv = levels(&graph);
+        assert_eq!(lv, vec![vec![a], vec![b], vec![d], vec![0]]);
+    }
+
+    #[test]
+    fn levels_duplicate_edges() {
+        // A → B connected twice: B is still level 1 exactly once.
+        let mut graph = AudioGraph::with_master();
+        let a = graph.add_node(effect_node("A"));
+        let b = graph.add_node(effect_node("B"));
+        graph.connect(a, b);
+        graph.connect(a, b);
+        graph.connect(b, 0);
+
+        assert_eq!(levels(&graph), vec![vec![a], vec![b], vec![0]]);
+    }
+
+    #[test]
+    fn levels_orphan_node_joins_source_level() {
+        // Unconnected node has in-degree 0 → level 0 alongside the chain source.
+        let mut graph = AudioGraph::with_master();
+        let a = graph.add_node(effect_node("A"));
+        let orphan = graph.add_node(effect_node("Orphan"));
+        graph.connect(a, 0);
+
+        let lv = levels(&graph);
+        assert_eq!(lv.len(), 2);
+        assert!(lv[0].contains(&a) && lv[0].contains(&orphan));
+        assert_eq!(lv[1], vec![0]);
+    }
+
+    #[test]
+    fn levels_master_only() {
+        let graph = AudioGraph::with_master();
+        assert_eq!(levels(&graph), vec![vec![0]]);
+        assert!(!GraphState::from_graph(&graph).cyclic);
+    }
+
+    #[test]
+    fn levels_cycle_marks_cyclic_and_excludes_residual() {
+        // A → B → A cycle, Master unconnected: A and B are residual (never
+        // rendered), Master alone is sortable. The cyclic flag keeps rendering
+        // on the serial legacy path.
+        let mut graph = AudioGraph::with_master();
+        let a = graph.add_node(effect_node("A"));
+        let b = graph.add_node(effect_node("B"));
+        graph.connect(a, b);
+        graph.connect(b, a);
+
+        let state = GraphState::from_graph(&graph);
+        assert!(state.cyclic);
+        assert_eq!(state.topo_order, vec![0]);
+        assert_eq!(state.topo_levels, vec![vec![0]]);
+        assert!(!state.topo_levels.iter().flatten().any(|&n| n == a || n == b));
+    }
+
+    #[test]
+    fn levels_self_loop_marks_cyclic() {
+        let mut graph = AudioGraph::with_master();
+        let a = graph.add_node(effect_node("A"));
+        graph.connect(a, a);
+        graph.connect(a, 0);
+
+        let state = GraphState::from_graph(&graph);
+        assert!(state.cyclic);
     }
 }

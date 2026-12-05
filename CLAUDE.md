@@ -8,9 +8,9 @@ Full design in [SPECIFICATION.md](SPECIFICATION.md). Design docs in [designs/](d
 ### What's built
 - **mb-ir**: Complete. All IR types (Song, Pattern, Cell, Instrument, Sample, Effect, AudioGraph, Event, MusicalTime). Tests passing.
 - **mb-formats**: MOD and BMX parsers complete. MOD: header, samples, patterns, period-to-note, all effect types. BMX: machines, connections, patterns, sequences, CWAV samples, wave root_note pitch correction. WAV read/write.
-- **mb-engine**: Working. Block-based rendering with sub-tick splitting, TrackerMachine (encapsulates channel logic), modulator-based effects (vibrato, tremolo, arpeggio, retrigger), envelope state, beat-based scheduling via MusicalTime, lazy EventSource/ClipSource model, song end detection.
+- **mb-engine**: Working. Block-based rendering with sub-tick splitting, level-parallel graph rendering via an optional std worker pool (design 026 M1), TrackerMachine (encapsulates channel logic), modulator-based effects (vibrato, tremolo, arpeggio, retrigger), envelope state, beat-based scheduling via MusicalTime, lazy EventSource/ClipSource model, song end detection.
 - **mb-audio**: Working. AudioOutput trait, CpalOutput with ring buffer, stereo stream with spin-wait writes. Forces 2-channel output for macOS compatibility.
-- **mb-master**: Headless Controller. Unified API for song loading, real-time playback (audio thread), offline rendering, edit dispatch (SetCell, SetNodeBypass, SetSeqEntry), track mute. Builds machines with optional Faust JIT replacement (`faust` feature, enabled by default).
+- **mb-master**: Headless Controller. Unified API for song loading, real-time playback (audio thread), offline rendering (same engine setup and block loop as playback), edit dispatch (SetCell, SetNodeBypass, SetSeqEntry), track mute. Builds machines with optional Faust JIT replacement (`faust` feature, enabled by default).
 - **mb-faust**: Faust JIT integration via libfaust C API. Compiles Faust DSP strings/files at runtime, wraps as Machine. Registry maps Buzz machine names → embedded Faust DSP sources (Filter 2, Reverb 2, Freeverb, WahPro, WahPro2). Param order/ranges match the Buzz originals (see [designs/005](designs/005-faust-integration.md#porting-buzz-machines-parameter-fidelity)).
 - **GUI (src/main.rs)**: imgui-rs shell. 3-panel layout, file dialog, playback controls, pattern editor with edit mode (note/hex entry, copy/paste, undo/redo), audio graph visualization, sequence editor. UI state in `GuiState`, delegates to `Controller`.
 - **mb-cli (src/bin/cli.rs)**: CLI binary for headless playback and WAV export via Controller.
@@ -22,7 +22,7 @@ Full design in [SPECIFICATION.md](SPECIFICATION.md). Design docs in [designs/](d
 - L-R-R-L channel panning (classic Amiga stereo)
 - Song end detection (stops at last pattern row, handles PatternBreak/PositionJump)
 - Effects: VolumeSlide, PortaUp/Down, TonePorta, TonePortaVolSlide, Vibrato, VibratoVolSlide, Tremolo, Arpeggio, RetriggerNote, NoteCut, SampleOffset, FineVolumeSlide, FinePorta
-- Machine trait + audio graph: TrackerMachine, AmigaFilter, PassthroughMachine
+- Closed `MachineInstance` enum + audio graph: TrackerMachine, AmigaFilter, PassthroughMachine, optional FaustMachine
 - Faust JIT machines: Jeskola Filter 2, Jeskola Reverb 2, Jeskola Freeverb, FSM WahPro, FSM WahPro2
 - Effect machine parameter automation (BMX param patterns → `set_param`)
 - Pattern editing with edit mode toggle, undo/redo, copy/paste
@@ -102,7 +102,6 @@ HTML reports are generated in `target/criterion/`.
 - 16.16 fixed-point position limits sample addressing to 65535 frames — large MOD samples (>64KB) would wrap
 - `period_to_note` quantizes to nearest semitone, losing finetune precision vs direct period-based playback
 - Most Buzz machines fall through to PassthroughMachine (only Filter 2, Reverb 2, Freeverb, WahPro, WahPro2 have Faust implementations)
-- Jeskola Reverb 2 DSP is an approximation (no C++ source); only its param order/ranges are faithful
 - Pressing Play pauses while Faust JIT-compiles machines (~0.5–0.8s per WahPro2) — see [designs/024](designs/024-eager-faust-compilation.md)
 
 ## Architecture Reminders
@@ -112,7 +111,8 @@ HTML reports are generated in `target/criterion/`.
 - **f32 throughout**: Engine returns `[f32; 2]` from `render_frame()`. Channel rendering is pure f32 (volume/panning hoisted outside loop). No i16 in the render path.
 - **AudioStream trait**: `{ channel_config(), render(&mut AudioBuffer) }` — Machine extends AudioStream.
 - **Graph-based routing**: Tracker→AmigaFilter→Master (MOD), or arbitrary BMX graph. Per-node `mix_gains: Vec<f32>` for attenuation.
-- **Machine trait**: `Machine: AudioStream + Send { info, init, tick, stop, set_param, apply_event, set_speed }` — f32 buffers throughout
+- **Machine dispatch**: `Machine: AudioStream + Send` and its metadata live in `mb-ir::machine` (re-exported by `mb-engine`); graphs store closed `MachineInstance` enums for static render dispatch — f32 buffers throughout
+- **Graph render levels (design 026 M1)**: `GraphState` precomputes Kahn levels (`topo_levels`) and per-node `work` buffers; each level gathers → renders → swaps into `node_outputs`. Levels with enough estimated work (≥5 expensive Tracker/Faust jobs × frames ≥ 5×256, ≥64-frame sub-blocks) dispatch to the persistent `pool.rs` worker pool (std-only, auto-spawned at engine construction, `set_render_workers(0)` forces serial). Cyclic graphs keep the legacy serial scratch path; parallel output is bit-identical to serial by construction.
 - **TrackerMachine**: Encapsulates all channel logic. Owns channels, samples, instruments. Events routed via `EventTarget::NodeChannel(node_id, channel)`.
 - **Beat-based timing**: `MusicalTime { beat, sub_beat }` with `SUB_BEAT_UNIT = 720720` (LCM 1..16). Rows positioned in beat-space (speed-independent); speed only affects per-tick effects and NoteDelay.
 - **Event-driven**: patterns lazily emit events via EventSource/ClipSource cursors; engine consumes sorted event queue
@@ -121,6 +121,12 @@ HTML reports are generated in `target/criterion/`.
 - **cpal backend**: forces `config.channels = 2`; ring buffer carries interleaved f32 samples directly
 - **Faust machine injection**: `mb-master::build_machines()` calls `Engine::with_machines()` with pre-built machines; Faust replaces passthrough when `faust` feature is enabled
 - **Faust param order**: libfaust lists params alphabetically. DSPs standing in for Buzz machines prefix labels with `[N]` (C++ `pParameters[]` order) and use the machine's raw ranges/defaults — get these from the BMX PARA section or `~/code/buzzmachines`
+
+## Test What Runs
+
+Tests must exercise the same code path the app runs. Never keep a second implementation of runtime behaviour (render loop, engine setup, machine construction, edit handling) just for tests, export or tooling: share the code and vary only the input or output sink. When a runtime path can't run in a test (e.g. it needs an audio device), factor the logic into a shared function that the test drives, and keep the untestable shell trivial. If a design would make tests and runtime diverge, flag it and redesign rather than accept it.
+
+Current shared paths in `mb-master`: `start_engine` (machine finalisation, scheduling, mute bypasses) and `render_grid_blocks` (the tick-aligned block loop) serve both live playback and offline export / snapshot tests.
 
 ## Code Conventions
 
@@ -136,6 +142,7 @@ HTML reports are generated in `target/criterion/`.
 ```
 masterblaster-rs/
 ├── Cargo.toml              # Workspace root + main app package
+├── ARCHITECTURE.md         # Crate dependencies + layer/runtime restrictions
 ├── SPECIFICATION.md
 ├── .cargo/
 │   └── config.toml         # Cargo aliases (cli, ta)
@@ -158,10 +165,11 @@ masterblaster-rs/
 │       └── undo.rs          # Undo/redo stack
 ├── faust/                  # Faust DSP source files
 │   ├── filter2.dsp         # Jeskola Filter 2 (multimode SVF)
-│   ├── reverb2.dsp         # Jeskola Reverb 2 (Schroeder + ER + high cutoff)
+│   ├── reverb2.dsp         # Jeskola Reverb 2 (Gardner medium room + Moorer ER, measured from oracles)
 │   ├── reverb.dsp          # Jeskola Freeverb (Freeverb + hi/lo cut + pre-delay)
 │   ├── wahpro.dsp          # FSM WahPro
-│   └── wahpro2.dsp         # FSM WahPro2
+│   ├── wahpro2.dsp         # FSM WahPro2
+│   └── zephod_phaser.dsp   # Zephod Phaser (clean-room, oracle-derived)
 ├── designs/                # Design documents (active + completed/)
 ├── tests/
 │   ├── fixtures/
@@ -175,9 +183,11 @@ masterblaster-rs/
 └── crates/
     ├── mb-ir/src/           # Core IR types (no_std)
     │   ├── audio_buffer.rs  # AudioBuffer: multichannel f32 planar buffer
-    │   └── audio_traits.rs  # AudioSource, AudioStream, ChannelConfig traits
+    │   ├── audio_traits.rs  # AudioSource, AudioStream, ChannelConfig traits
+    │   └── machine.rs       # Machine trait + metadata (extends AudioStream)
     ├── mb-engine/src/       # Playback engine (no_std)
-    │   ├── machine.rs       # Machine trait (extends AudioStream)
+    │   ├── machine.rs       # MachineInstance: closed enum with static dispatch
+    │   ├── pool.rs          # Level-parallel render worker pool (std only)
     │   └── machines/        # Built-in machines (amiga_filter.rs)
     ├── mb-audio/src/        # Audio output backends (cpal)
     ├── mb-formats/src/      # Format parsers (MOD, BMX, WAV)
