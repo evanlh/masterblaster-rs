@@ -10,7 +10,7 @@ Full design in [SPECIFICATION.md](SPECIFICATION.md). Design docs in [designs/](d
 - **mb-formats**: MOD and BMX parsers complete. MOD: header, samples, patterns, period-to-note, all effect types. BMX: machines, connections, patterns, sequences, CWAV samples, wave root_note pitch correction. WAV read/write.
 - **mb-engine**: Working. Block-based rendering with sub-tick splitting, level-parallel graph rendering via an optional std worker pool (design 026 M1), TrackerMachine (encapsulates channel logic), modulator-based effects (vibrato, tremolo, arpeggio, retrigger), envelope state, beat-based scheduling via MusicalTime, lazy EventSource/ClipSource model, song end detection.
 - **mb-audio**: Working. AudioOutput trait, CpalOutput with ring buffer, stereo stream with spin-wait writes. Forces 2-channel output for macOS compatibility.
-- **mb-master**: Headless Controller. Unified API for song loading, real-time playback (audio thread), offline rendering, edit dispatch (SetCell, SetNodeBypass, SetSeqEntry), track mute. Builds machines with optional Faust JIT replacement (`faust` feature, enabled by default).
+- **mb-master**: Headless Controller. Unified API for song loading, real-time playback (audio thread), offline rendering (same engine setup and block loop as playback), edit dispatch (SetCell, SetNodeBypass, SetSeqEntry), track mute. Builds machines with optional Faust JIT replacement (`faust` feature, enabled by default).
 - **mb-faust**: Faust JIT integration via libfaust C API. Compiles Faust DSP strings/files at runtime, wraps as Machine. Registry maps Buzz machine names → embedded Faust DSP sources (Filter 2, Reverb 2, Freeverb, WahPro, WahPro2). Param order/ranges match the Buzz originals (see [designs/005](designs/005-faust-integration.md#porting-buzz-machines-parameter-fidelity)).
 - **GUI (src/main.rs)**: imgui-rs shell. 3-panel layout, file dialog, playback controls, pattern editor with edit mode (note/hex entry, copy/paste, undo/redo), audio graph visualization, sequence editor. UI state in `GuiState`, delegates to `Controller`.
 - **mb-cli (src/bin/cli.rs)**: CLI binary for headless playback and WAV export via Controller.
@@ -121,6 +121,12 @@ HTML reports are generated in `target/criterion/`.
 - **cpal backend**: forces `config.channels = 2`; ring buffer carries interleaved f32 samples directly
 - **Faust machine injection**: `mb-master::build_machines()` calls `Engine::with_machines()` with pre-built machines; Faust replaces passthrough when `faust` feature is enabled
 - **Faust param order**: libfaust lists params alphabetically. DSPs standing in for Buzz machines prefix labels with `[N]` (C++ `pParameters[]` order) and use the machine's raw ranges/defaults — get these from the BMX PARA section or `~/code/buzzmachines`
+
+## Test What Runs
+
+Tests must exercise the same code path the app runs. Never keep a second implementation of runtime behaviour (render loop, engine setup, machine construction, edit handling) just for tests, export or tooling: share the code and vary only the input or output sink. When a runtime path can't run in a test (e.g. it needs an audio device), factor the logic into a shared function that the test drives, and keep the untestable shell trivial. If a design would make tests and runtime diverge, flag it and redesign rather than accept it.
+
+Current shared paths in `mb-master`: `start_engine` (machine finalisation, scheduling, mute bypasses) and `render_grid_blocks` (the tick-aligned block loop) serve both live playback and offline export / snapshot tests.
 
 ## Code Conventions
 

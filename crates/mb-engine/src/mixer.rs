@@ -678,6 +678,18 @@ impl Engine {
         frames_to_block_boundary(self.sample_counter, self.samples_per_tick)
     }
 
+    /// Render the next block on the tick-aligned grid into the front of `block`.
+    /// Live playback and offline export both render through this.
+    ///
+    /// Pre: `block.len() >= BLOCK_SIZE`.
+    /// Post: returns n = `frames_until_block_boundary()` as it was on entry, and
+    /// `block[..n]` holds the rendered frames.
+    pub fn render_grid_block(&mut self, block: &mut [[f32; 2]]) -> usize {
+        let frames = self.frames_until_block_boundary();
+        self.render_block(&mut block[..frames]);
+        frames
+    }
+
     /// Get the current playback position.
     pub fn position(&self) -> MusicalTime {
         self.current_time
@@ -886,15 +898,13 @@ mod tests {
         assert_eq!(frames_to_block_boundary(0, 0), 1);
     }
 
-    /// Render one tick's worth of frames the way the live loop does, recording block sizes.
+    /// Render `ticks` ticks of grid blocks, recording each block's size.
     fn live_block_sizes(engine: &mut Engine, ticks: u32) -> Vec<usize> {
         let total = (engine.samples_per_tick * ticks) as usize;
         let mut buffer = vec![[0.0f32; 2]; BLOCK];
         let mut sizes = Vec::new();
         while sizes.iter().sum::<usize>() < total {
-            let frames = engine.frames_until_block_boundary();
-            engine.render_block(&mut buffer[..frames]);
-            sizes.push(frames);
+            sizes.push(engine.render_grid_block(&mut buffer));
         }
         sizes
     }

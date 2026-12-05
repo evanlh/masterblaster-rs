@@ -13,7 +13,7 @@ Updated: 20261205
 - [x] A6: In-place gather (remove the scratch→output copy)
 - [x] A7: Lazy `clear_outputs` (only silence buffers actually written)
 - [x] M1: Parallel render of independent topo "levels"
-- [ ] O1: Batch offline rendering into `BLOCK_SIZE` chunks
+- [x] O1: Batch offline rendering into `BLOCK_SIZE` chunks (via the shared live/offline render loop)
 - [ ] M2: Parallel offline render
 - [x] T1: Throttle the winit redraw loop during playback (`ControlFlow::Poll` → `WaitUntil`)
 - [x] T2: Remove per-frame allocation in `track_position_modeline`
@@ -314,6 +314,8 @@ estimates instead of a flat expensive count in the work gate.
 
 #### O1: Batch offline rendering (higher benchmark priority than M1)
 
+**Done (2026-12-05), differently from the plan below:** offline export now uses the live playback loop itself (`render_grid_blocks`), so its samples match playback rather than the old frame-by-frame export. See G1.
+
 `render_song_frames` still calls `render_frame()` for every sample, even after A1/A4/A5.
 Render reusable `BLOCK_SIZE` chunks instead, appending up to 256 frames per iteration.
 Add an engine API such as `render_block_until_finished(&mut [[f32; 2]]) -> usize` so
@@ -383,7 +385,7 @@ Buzz calls machines with blocks of up to 256 samples on a grid that restarts at 
 
 Invariant: ∀ live block b, b.start − tick_start(b) ≡ 0 (mod BLOCK_SIZE) ∧ 1 ≤ b.len ≤ min(BLOCK_SIZE, tick_end(b) − b.start).
 
-Offline export still renders frame by frame (O1), so it is off-grid until O1 lands.
+Offline export now runs through the same `start_engine` and `render_grid_blocks` as live playback (see CLAUDE.md "Test what runs"), so snapshot tests exercise the live block grid. Like playback, export stops at the end of the block in which the song end is detected (up to `BLOCK_SIZE − 1` frames later than the old frame-by-frame export, which ran 1 frame past the last tick).
 
 ### Part C — UI jank
 
