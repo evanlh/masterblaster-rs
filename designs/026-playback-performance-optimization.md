@@ -14,7 +14,7 @@ Updated: 20261205
 - [x] A7: Lazy `clear_outputs` (only silence buffers actually written)
 - [x] M1: Parallel render of independent topo "levels"
 - [x] O1: Batch offline rendering into `BLOCK_SIZE` chunks (via the shared live/offline render loop)
-- [ ] M2: Parallel offline render
+- [-] M2: Parallel offline render — **rejected** (export would diverge from playback; see M2)
 - [x] T1: Throttle the winit redraw loop during playback (`ControlFlow::Poll` → `WaitUntil`)
 - [x] T2: Remove per-frame allocation in `track_position_modeline`
 - [ ] T3: Hoist the per-cell clip/pattern lookup in the pattern editor
@@ -334,6 +334,8 @@ None of those paths benefits from M1; only `faust_engine_parallel_4/8` directly 
 its intended advantage.
 
 #### M2: Parallel offline render
+
+**Rejected (2026-12-05):** time-partitioned export with warm-up priming renders differently from live playback, which breaks the CLAUDE.md "Test What Runs" rule (snapshot tests must exercise the playback path). Export speed comes from the shared block loop (O1) and the DSP work in Part D instead.
 
 `render_song_frames` (mb-master `lib.rs:492-503`) renders frame-by-frame serially. For
 WAV export only (not needed for live playback), try block-level parallelism: divide the
