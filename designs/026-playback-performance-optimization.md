@@ -1,7 +1,7 @@
 # 026: Playback Performance Optimization
 
 Created: 20261014
-Updated: 20261109
+Updated: 20261205
 
 ## Status
 
@@ -19,6 +19,11 @@ Updated: 20261109
 - [x] T2: Remove per-frame allocation in `track_position_modeline`
 - [ ] T3: Hoist the per-cell clip/pattern lookup in the pattern editor
 - [ ] T4: Cache the graph-panel layout (`compute_graph_layers` + node centers)
+- [x] D1: Flush Faust denormals (`-ftz 2`, compile cache keyed on arguments)
+- [~] D2: Optimise the costliest ports (ScrapMan done, FlaserBox partial, SprayMan open)
+- [ ] D3: Flush-to-zero/denormals-are-zero CPU flags on the audio and pool threads (non-Faust code)
+- [ ] D4: Re-tune the M1 spawn/dispatch gates now that D1 cut per-DSP cost
+- [x] G1: Render live playback on the tick-aligned `BLOCK_SIZE` grid
 
 ## Problem
 
@@ -40,7 +45,7 @@ allocations, the per-sample redundancy in the channel loop, and the GUI's busy l
 
 ## Measurements
 
-All numbers from `--release`, on this machine (Apple Silicon, macOS).
+All numbers from `--release`, on this machine (Intel i7-1068NG7, 4 cores / 8 threads, macOS).
 
 | Benchmark | Path | Faust | Realtime factor |
 |-----------|------|-------|-----------------|
@@ -338,6 +343,47 @@ live playback, and offline export only needs to be "fast enough".
 
 - **Impact**: nice-to-have; ~N× wall-clock on offline export for stateful-DSP songs.
 - **Risk**: medium (state-priming correctness is easy to get subtly wrong).
+
+### Part D — DSP cost and block-grid fidelity
+
+#### D1: Flush Faust denormals
+
+Reverb, delay and filter tails decay into subnormal floats, which x86 processes many times slower than normal floats. Nothing flushed them, so a song's cost rose as its effects went quiet. `compile_arguments` now passes `-ftz 2` (Faust's bitmask flush-to-zero in every recursive signal), and the machine-code cache key includes the compile arguments so factories built without it are not reused.
+
+- **Measured** (House – Yeah Yeah, 53 effects): mean 256-frame block 2.98 → 0.40 ms, blocks over the 5.8 ms budget 21 → 0. Open Thoughts: 2.77 → 1.32 ms, 757 → 0 over budget. WAV export CPU time ~2.3× lower.
+- **Fidelity**: output differs by ≤ 1 LSB (16-bit) on ~0.14% of samples; all port tests pass.
+
+#### D2: Optimise the costliest ports
+
+`cargo run --release -p mb-faust --example port_costs -- costs faust/` ranks every port by CPU per second of audio on a never-silent test signal; `-- diff old.dsp new.dsp` checks an optimisation leaves the output unchanged. Three ports dominate (2026-12-05, before D2): ScrapMan ~70 ms/s, SprayMan ~50–65 ms/s, FlaserBox ~48 ms/s. Everything else is under 12 ms/s (WahPro/WahPro2 ~12, most under 7).
+
+Done, bit-identical on the test signal:
+
+- **ScrapMan → ~35 ms/s.** Each of the 24 voices re-hashed its grain index with `sin()` every sample. The hashes are now computed once per sample at the scheduler and latched per voice at grain start.
+- **FlaserBox → ~41 ms/s.** Faust inlined the phaser coefficient's division `(1−a)/(1+a)` into all 48 all-pass stages (96 serial divides per sample). An identity `max(-1, c)` stops the inlining.
+
+Tried, no measurable gain: single-`sin` or polynomial envelopes in ScrapMan, removing SprayMan's per-voice `pow(2, -k)`, Faust `-vec` (20–80% slower on these three), `-mcd 0`, and held reciprocals in SprayMan's envelope (inconclusive under system load, not bit-identical).
+
+Remaining cost:
+
+- **FlaserBox:** the 48-stage phaser chain is ~70% of its cost (12 stages: 41 → 19 ms/s). All 48 are computed because `select2` evaluates both branches; making only `Stages` stages run needs a structural change, e.g. Faust `ondemand` or a native Rust phaser.
+- **ScrapMan / SprayMan:** cost scales linearly with the 24-voice pool (12 voices ≈ half) and is spread across per-voice bookkeeping. Idle voices still compute every sample. The same structural options apply.
+
+#### D3: CPU flush-to-zero flags on render threads
+
+MXCSR FTZ/DAZ (FPCR.FZ on ARM) are per-thread, so they must be set on the audio thread and every M1 pool worker. Only non-Faust code benefits after D1.
+
+#### D4: Re-tune the M1 gates
+
+The M1 work thresholds were measured before D1 made each DSP ~7× cheaper; re-measure whether the pool still pays for itself.
+
+#### G1: Live playback on the tick-aligned block grid
+
+Buzz calls machines with blocks of up to 256 samples on a grid that restarts at every tick, and the ports model that grid (control updates per block, silent-block cuts). The live loop also cut blocks every 441 frames for 10 ms position reports, shifting the grid off the tick. `Engine::frames_until_block_boundary` now gives the frames to the next grid boundary (next `BLOCK_SIZE` multiple from the tick start, or the tick end), the loop renders exactly that, and the position is stored after every block (≤ 5.8 ms cadence).
+
+Invariant: ∀ live block b, b.start − tick_start(b) ≡ 0 (mod BLOCK_SIZE) ∧ 1 ≤ b.len ≤ min(BLOCK_SIZE, tick_end(b) − b.start).
+
+Offline export still renders frame by frame (O1), so it is off-grid until O1 lands.
 
 ### Part C — UI jank
 

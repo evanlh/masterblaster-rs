@@ -71,26 +71,38 @@ with {
   };
 };
 
-// one grain voice: round-robin over the pool; (age, grain index + 1) latched at its start
-voice(v, y, spawn, kidx) = g * de.fdelay(maxdel, min(maxdel - 2, d), y)
+// per-grain random draws, hashed once per sample from the scheduler's grain index;
+// each voice latches them when its grain starts
+draws(kidx) = dfrac, sfrac, ofrac
 with {
-  st = spawn * (fmod(kidx, nvoice) == v);
-  tk = core ~ (_, _)
-  with {
-    core(pt, pkv) = select2(st, pt + 1.0, 0.0), select2(st, pkv, kidx + 1.0);
-  };
-  t   = tk : (_, !);
-  k   = (tk : (!, _)) - 1.0;
-  d0  = dmin + hash(k * 3.1 + 0.11) * (dmax - dmin);
-  sl  = (2.0 * hash(k * 3.1 + 0.37) - 1.0) * smax;
-  oc  = 0.5 * (hash(k * 3.1 + 0.73) * 100.0 < full_p);
-  act = (k >= 0.0) * (t < grainS);
+  dfrac = hash(kidx * 3.1 + 0.11);
+  sfrac = hash(kidx * 3.1 + 0.37);
+  ofrac = hash(kidx * 3.1 + 0.73);
+};
+latch(st, x) = select2(st, _, x) ~ _;
+
+// one grain voice: round-robin over the pool; age, start flag and draws latched at its start
+voice(v, y, spawn, kidx, dfrac, sfrac, ofrac) = g * de.fdelay(maxdel, min(maxdel - 2, d), y)
+with {
+  st  = spawn * (fmod(kidx, nvoice) == v);
+  t   = select2(st, _ + 1.0, 0.0) ~ _;
+  started = latch(st, 1.0);
+  d0  = dmin + latch(st, dfrac) * (dmax - dmin);
+  sl  = (2.0 * latch(st, sfrac) - 1.0) * smax;
+  oc  = 0.5 * (latch(st, ofrac) * 100.0 < full_p);
+  act = started * (t < grainS);
   d   = d0 + (sl + oc) * t;
   g   = act * vgain * env(t);
 };
 
-bank(y) = par(v, nvoice, voice(v, y, sp, kk)) :> _
-with { sp = scheduler : (_, !); kk = scheduler : (!, _); };
+bank(y) = par(v, nvoice, voice(v, y, sp, kk, df, sf, of)) :> _
+with {
+  sp = scheduler : (_, !);
+  kk = scheduler : (!, _);
+  df = draws(kk) : (_, !, !);
+  sf = draws(kk) : (!, _, !);
+  of = draws(kk) : (!, !, _);
+};
 wetsig(x) = (+(x) : bank) ~ (*(fbk) : ma.tanh);
 mono(x) = gain(dry_p) * x + gain(wet_p) * wetsig(x) + keep;
 process = _, _ : (+ : *(0.5)) : mono <: _, _;

@@ -136,7 +136,9 @@ chain(c) = seq(i, 48, outs(i)) : sel with {
   outs(i) = par(j, i, _), (_ <: _, ap(c));
   sel = par(i, 48, _), _ : ba.selectn(49, r(stages));
 };
-coef(v) = (1.0 - a) / (1.0 + a) with {
+// c lies in (-1, 1], so max(-1, c) == c. The max stops Faust from inlining the division into
+// all 48 all-pass stages (a serial chain of divides); c is computed once and multiplied.
+coef(v) = max(-1.0, (1.0 - a) / (1.0 + a)) with {
   a = tan(ma.PI * min(f, 0.45 * ma.SR) / ma.SR); f = floor(r(prng) * kms) * (1.0 + v) * 0.5; };
 phaser(x, c, fb) = (+(x) : chain(c)) ~ *(fb);
 

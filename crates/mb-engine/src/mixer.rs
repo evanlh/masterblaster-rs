@@ -205,6 +205,17 @@ fn tracker_mix_gain(num_channels: u32) -> f32 {
 }
 
 /// Copy N frames from scratch buffer to node output buffer.
+/// Frames from `sample_counter` to the next sub-block boundary: the next
+/// `BLOCK_SIZE` multiple counted from the tick start, or the tick end if sooner.
+/// Buzz machines see blocks on this grid, and the ports model it.
+///
+/// Post: result >= 1, and result <= BLOCK_SIZE.
+fn frames_to_block_boundary(sample_counter: u32, samples_per_tick: u32) -> usize {
+    let to_block = mb_ir::BLOCK_SIZE - sample_counter as usize % mb_ir::BLOCK_SIZE;
+    let to_tick = samples_per_tick.saturating_sub(sample_counter) as usize;
+    to_block.min(to_tick).max(1)
+}
+
 fn copy_scratch_to_output(scratch: &mb_ir::AudioBuffer, output: &mut mb_ir::AudioBuffer, frames: usize) {
     let src_l = scratch.channel(0);
     let src_r = scratch.channel(1);
@@ -661,6 +672,12 @@ impl Engine {
         }
     }
 
+    /// Frames the caller should render next to stay on the tick-aligned
+    /// `BLOCK_SIZE` grid (see `frames_to_block_boundary`).
+    pub fn frames_until_block_boundary(&self) -> usize {
+        frames_to_block_boundary(self.sample_counter, self.samples_per_tick)
+    }
+
     /// Get the current playback position.
     pub fn position(&self) -> MusicalTime {
         self.current_time
@@ -843,6 +860,52 @@ mod tests {
     /// Check if f32 stereo frame is non-silent.
     fn is_nonsilent(frame: &[f32; 2]) -> bool {
         frame[0] != 0.0 || frame[1] != 0.0
+    }
+
+    // --- Block grid: sub-blocks restart at each tick and run BLOCK_SIZE frames ---
+
+    const BLOCK: usize = mb_ir::BLOCK_SIZE;
+
+    #[test]
+    fn grid_boundary_is_a_full_block_at_tick_start() {
+        assert_eq!(frames_to_block_boundary(0, 5250), BLOCK);
+    }
+
+    #[test]
+    fn grid_boundary_completes_a_partial_block() {
+        assert_eq!(frames_to_block_boundary(BLOCK as u32 + 100, 5250), BLOCK - 100);
+    }
+
+    #[test]
+    fn grid_boundary_stops_at_the_tick() {
+        assert_eq!(frames_to_block_boundary(5120, 5250), 130);
+    }
+
+    #[test]
+    fn grid_boundary_is_never_zero_without_a_tick_length() {
+        assert_eq!(frames_to_block_boundary(0, 0), 1);
+    }
+
+    /// Render one tick's worth of frames the way the live loop does, recording block sizes.
+    fn live_block_sizes(engine: &mut Engine, ticks: u32) -> Vec<usize> {
+        let total = (engine.samples_per_tick * ticks) as usize;
+        let mut buffer = vec![[0.0f32; 2]; BLOCK];
+        let mut sizes = Vec::new();
+        while sizes.iter().sum::<usize>() < total {
+            let frames = engine.frames_until_block_boundary();
+            engine.render_block(&mut buffer[..frames]);
+            sizes.push(frames);
+        }
+        sizes
+    }
+
+    #[test]
+    fn live_blocks_restart_their_grid_at_every_tick() {
+        let mut engine = Engine::new(song_with_sample(vec![0; 10], 64), SAMPLE_RATE);
+        engine.play();
+        let tick = engine.samples_per_tick as usize;
+        let one_tick: Vec<usize> = (0..tick).step_by(BLOCK).map(|start| BLOCK.min(tick - start)).collect();
+        assert_eq!(live_block_sizes(&mut engine, 2), [one_tick.clone(), one_tick].concat());
     }
 
     #[test]

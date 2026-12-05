@@ -555,8 +555,6 @@ fn run_audio_loop(
     edit_consumer: &mut ringbuf::HeapCons<Edit>,
     sample_rate: u32,
 ) {
-    let report_interval = (sample_rate / 100) as u64;
-    let mut frame_count: u64 = 0;
     let mut edit_buf: Vec<Edit> = alloc_permit(Vec::new);
     let mut batch = [[0.0f32; 2]; BLOCK_SIZE];
     let mut interleaved = [0.0f32; BLOCK_SIZE * 2];
@@ -568,7 +566,8 @@ fn run_audio_loop(
             edit_buf.clear();
         }
 
-        let n = frames_until_report(frame_count, report_interval, BLOCK_SIZE);
+        // Render exactly one grid block so machines see Buzz's tick-aligned blocks.
+        let n = engine.frames_until_block_boundary();
         engine.render_block(&mut batch[..n]);
 
         // Interleave for output
@@ -578,10 +577,7 @@ fn run_audio_loop(
         }
         output.write(&interleaved[..n * 2]);
 
-        frame_count += n as u64;
-        if frame_count.is_multiple_of(report_interval) {
-            current_time.store(pack_time(engine.position()), Ordering::Relaxed);
-        }
+        current_time.store(pack_time(engine.position()), Ordering::Relaxed);
     }
 
     let silence = [0.0f32; BLOCK_SIZE * 2];
@@ -599,12 +595,6 @@ fn drain_edits(consumer: &mut ringbuf::HeapCons<Edit>, buf: &mut Vec<Edit>) {
     while let Some(edit) = consumer.try_pop() {
         buf.push(edit);
     }
-}
-
-/// Frames to render before the next position report, clamped to batch_size.
-fn frames_until_report(frame_count: u64, interval: u64, batch_size: usize) -> usize {
-    let remaining = interval - (frame_count % interval);
-    (remaining as usize).min(batch_size)
 }
 
 /// Check if placing a clip with the given duration at the given beat would overlap
