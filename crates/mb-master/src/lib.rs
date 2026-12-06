@@ -583,11 +583,10 @@ fn run_audio_loop(
     edit_consumer: &mut ringbuf::HeapCons<Edit>,
     sample_rate: u32,
 ) {
-    let mut edit_buf: Vec<Edit> = alloc_permit(Vec::new);
     let mut interleaved = [0.0f32; BLOCK_SIZE * 2];
 
     let before_block = |engine: &mut Engine| {
-        apply_pending_edits(engine, edit_consumer, &mut edit_buf);
+        apply_pending_edits(engine, edit_consumer);
         !stop_signal.load(Ordering::Relaxed)
     };
     let write_block = |engine: &Engine, block: &[[f32; 2]]| {
@@ -607,13 +606,10 @@ fn run_audio_loop(
     }
 }
 
-/// Apply edits sent from the UI thread since the last block.
-fn apply_pending_edits(engine: &mut Engine, consumer: &mut ringbuf::HeapCons<Edit>, buffer: &mut Vec<Edit>) {
-    alloc_permit(|| drain_edits(consumer, buffer));
-    if !buffer.is_empty() {
-        engine.apply_edits(buffer);
-        buffer.clear();
-    }
+/// Apply edits sent from the UI thread since the last block, one at a time
+/// straight from the ring buffer so the audio thread never allocates.
+fn apply_pending_edits(engine: &mut Engine, consumer: &mut ringbuf::HeapCons<Edit>) {
+    consumer.pop_iter().for_each(|edit| engine.apply_edits(std::slice::from_ref(&edit)));
 }
 
 /// Interleave stereo frames into `destination`; returns the filled prefix.
@@ -621,13 +617,6 @@ fn interleave<'a>(frames: &[[f32; 2]], destination: &'a mut [f32]) -> &'a [f32] 
     frames.iter().zip(destination.chunks_exact_mut(2))
         .for_each(|(frame, pair)| pair.copy_from_slice(frame));
     &destination[..frames.len() * 2]
-}
-
-/// Drain all available edits from the consumer into the buffer.
-fn drain_edits(consumer: &mut ringbuf::HeapCons<Edit>, buf: &mut Vec<Edit>) {
-    while let Some(edit) = consumer.try_pop() {
-        buf.push(edit);
-    }
 }
 
 /// Check if placing a clip with the given duration at the given beat would overlap
@@ -653,9 +642,31 @@ fn track_end_time(song: &Song, track_idx: usize) -> mb_ir::MusicalTime {
         .unwrap_or(mb_ir::MusicalTime::zero())
 }
 
+/// Fails any heap allocation made inside `assert_no_alloc` in this crate's tests.
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ringbuf::traits::Observer;
+
+    /// Number of edits queued by the UI between two audio blocks in the alloc test.
+    const QUEUED_EDIT_COUNT: usize = 8;
+
+    fn bypass_edit(bypassed: bool) -> Edit {
+        Edit::SetNodeBypass { node: 0, bypassed }
+    }
+
+    #[test]
+    fn applying_pending_edits_does_not_allocate() {
+        let mut engine = Engine::new(Song::with_channels("edits", 1), DEFAULT_SAMPLE_RATE);
+        let (mut producer, mut consumer) = HeapRb::<Edit>::new(EDIT_RING_CAPACITY).split();
+        (0..QUEUED_EDIT_COUNT).for_each(|index| { let _ = producer.try_push(bypass_edit(index % 2 == 0)); });
+        assert_no_alloc::assert_no_alloc(|| apply_pending_edits(&mut engine, &mut consumer));
+        assert!(consumer.is_empty());
+    }
 
     /// Build a controller with a simple song: 1 track, 2 clips (16 rows each), rpb=4.
     fn test_controller() -> Controller {

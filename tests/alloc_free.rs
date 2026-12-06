@@ -1,6 +1,6 @@
 //! Allocation-free render path tests.
 //!
-//! These tests verify that `Engine::render_frame()` does not allocate
+//! These tests verify that `Engine::render_grid_block()` does not allocate
 //! during the realtime phase. They render real fixture files for several
 //! seconds to catch allocations triggered by specific effect combinations,
 //! pattern breaks, or sample edge cases.
@@ -14,6 +14,7 @@ use assert_no_alloc::{assert_no_alloc, AllocDisabler};
 static A: AllocDisabler = AllocDisabler;
 
 use mb_engine::Engine;
+use mb_ir::BLOCK_SIZE;
 use std::fs;
 use std::path::PathBuf;
 
@@ -32,19 +33,19 @@ fn load_bmx(name: &str) -> mb_ir::Song {
 }
 
 /// Render a song for `duration_frames`, aborting on any heap allocation.
-/// Exercises the full audio-thread hot path: render + position + is_finished.
+/// Exercises the audio-thread hot path as playback runs it: grid blocks,
+/// then position + is_finished after each block.
 fn assert_render_alloc_free(song: mb_ir::Song, duration_frames: usize) {
     let mut engine = Engine::new(song, 44100);
     engine.schedule_song();
     engine.play();
+    let mut block = [[0.0f32; 2]; BLOCK_SIZE];
 
     assert_no_alloc(|| {
-        for i in 0..duration_frames {
-            if engine.is_finished() { break; }
-            engine.render_frame();
-            if i % 441 == 0 {
-                let _ = engine.position();
-            }
+        let mut rendered = 0;
+        while rendered < duration_frames && !engine.is_finished() {
+            rendered += engine.render_grid_block(&mut block);
+            let _ = engine.position();
         }
     });
 }

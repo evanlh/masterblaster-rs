@@ -59,7 +59,7 @@ HTML reports are generated in `target/criterion/`.
 
 | Test file | What it covers |
 |-----------|---------------|
-| `tests/alloc_free.rs` | Verifies `Engine::render_frame()` makes zero heap allocations during playback. Uses `assert_no_alloc` with `AllocDisabler` as the global allocator. Renders real MOD/BMX fixtures for several seconds. |
+| `tests/alloc_free.rs` | Verifies `Engine::render_grid_block()` (the playback render path) makes zero heap allocations during playback. Uses `assert_no_alloc` with `AllocDisabler` as the global allocator. Renders real MOD/BMX fixtures for several seconds. |
 | `tests/snapshot_tests.rs` | WAV output snapshot tests via `Controller::render_to_wav`. Catches audio regressions. |
 | `tests/mod_playback.rs` | MOD engine integration tests (position, amplitude, sample rates, effects). |
 | `tests/bmx_fixtures.rs` | BMX parser integration tests (machines, tracks, connections, playback). |

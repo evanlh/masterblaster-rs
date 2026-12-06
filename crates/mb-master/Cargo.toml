@@ -16,3 +16,6 @@ mb-formats = { workspace = true }
 ringbuf = { workspace = true }
 assert_no_alloc = { version = "1.1", optional = true }
 mb-faust = { workspace = true, optional = true }
+
+[dev-dependencies]
+assert_no_alloc = "1.1"
